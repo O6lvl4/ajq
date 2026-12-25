@@ -1,0 +1,95 @@
+import env
+import fs
+import io
+import process
+import self.data.{J, JNull, JStr}
+import self.data
+import self.syntax
+import self.plan
+import self.machine
+
+type Options = { indent: Int, raw: Bool, null_input: Bool, filter: String?, files: List[String] }
+
+fn read_options(args: List[String]) -> Options! = {
+  var o = Options { indent: 2, raw: false, null_input: false, filter: none, files: [] }
+  for a in args {
+    if string.starts_with(a, "-") and a != "-" then {
+      for c in string.to_list(string.drop(a, 1)) {
+        match c {
+          "c" => { o.indent = 0 },
+          "r" => { o.raw = true },
+          "n" => { o.null_input = true },
+          _ => unknown(a)!,
+        }
+      }
+    } else if option.is_none(o.filter) then o.filter = some(a)
+    else o.files = o.files + [a]
+  }
+  ok(o)
+}
+
+fn unknown(a: String) -> Unit! = err("Unknown option: ${a}")
+
+fn message_of(e: J) -> String = match e {
+  JStr(s) => s,
+  other => "${data.compact(other)} (not a string)",
+}
+
+effect fn quit(code: Int, message: String) -> Unit = {
+  eprintln(message)
+  process.exit(code)
+}
+
+effect fn main() -> Unit = {
+  match read_options(env.args()) {
+    err(e) => quit(2, "ajq: error: ${e}")!,
+    ok(o) => match o.filter {
+      none => quit(2, "Usage: ajq [-c] [-r] [-n] FILTER [FILE...]")!,
+      some(text) => match syntax.parse(text) {
+        err(e) => quit(3, "ajq: error: ${e}")!,
+        ok(q) => match plan.compile(q) {
+          err(e) => quit(3, "ajq: error: ${e}")!,
+          ok(p) => feed(o, p)!,
+        },
+      },
+    },
+  }
+}
+
+effect fn feed(o: Options, p: plan.Plan) -> Unit = {
+  var out = machine.no_output()
+  var code = 0
+  if o.null_input then code = one(o, p, JNull, out)!
+  else {
+    let sources = if list.is_empty(o.files) then [io.read_to_end(io.stdin()!)!] else list.map(o.files, (f) => fs.read_bytes(f)!)!
+    for b in sources {
+      var at = 0
+      data.skip_space(b, at)
+      while at < bytes.len(b) and code != 2 {
+        match data.read_value(b, at, 0) {
+          ok(v) => {
+            let c = one(o, p, v, out)!
+            if c != 0 then code = c
+          },
+          err(e) => {
+            machine.flush(out)!
+            eprintln("ajq: error: ${e}")
+            code = 2
+          },
+        }
+        data.skip_space(b, at)
+      }
+    }
+  }
+  machine.flush(out)!
+  if code != 0 then process.exit(code)
+}
+
+effect fn one(o: Options, p: plan.Plan, v: J, mut out: machine.Output) -> Int = match machine.run(p, v, machine.Style { indent: o.indent, raw: o.raw }, out)! {
+  none => 0,
+  some(e) => {
+    machine.flush(out)!
+    eprintln("ajq: error: ${message_of(e)}")
+    5
+  },
+}

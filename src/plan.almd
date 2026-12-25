@@ -1,0 +1,525 @@
+// Compiles a filter to a flat list of integers: four per instruction.
+//
+// One value, `cur`, flows through the code. A slot belongs to one place in one
+// function, so what was stored before a fork is still there when the machine
+// comes back to it, and backtracking restores nothing but a few integers.
+import self.data.{J, JNull, JBool, JNum, JStr, JObj}
+import self.syntax
+import self.syntax.{Q, Here, Everything, Lit, Text, Var, Index, Slice, Each, Collect, Build, Neg, Pipe, Comma, Both, Either, Default, Math, If, Try, Reduce, Foreach, Let, Def, Call}
+import self.ops
+
+let OUT = 0
+let BACK = 1
+let LIT = 2
+let STORE = 3
+let LOAD = 4
+let FORK = 5
+let JUMP = 6
+let UNLESS = 7
+let FIELD = 8
+let INDEX = 9
+let EACH = 10
+let EACH_NEXT = 11
+let BEGIN = 12
+let APPEND = 13
+let END = 14
+let MATH = 15
+let TRY = 16
+let TRY_END = 17
+let CALL = 18
+let ENTER = 19
+let RETURN = 20
+let VAR = 21
+let OBJECT = 22
+let TAKE = 23
+let PLAIN = 24
+let WITH_ONE = 25
+let RANGE = 26
+let RANGE_NEXT = 27
+let SLICE = 28
+let TEXT = 29
+let ALT = 30
+let ALT_TEST = 31
+let ALT_ELSE = 32
+let NEG = 33
+let RAISE = 34
+let TRUTH = 35
+let CUT = 36
+let MARK = 37
+let TAIL = 38
+
+// A frame starts with where to go back to, whose frame that is, and the frame
+// the function was defined in.
+let HEAD = 3
+
+type Plan = {
+  code: List[Int],
+  consts: List[J],
+  entry: List[Int],
+  size: List[Int],
+  args: List[Int],
+  slots: Int,
+  known: Map[String, Int],
+}
+
+type Name =
+  | IsVar(String, Int, Int)
+  | IsFn(String, Int, Int, Int)
+  | IsArg(String, Int, Int)
+
+type Scope = { names: List[Name], level: Int }
+
+let PRELUDE = r"""
+def recurse(f): def r: ., (f | r); r;
+def recurse: recurse(.[]?);
+def range($from; $to): $from | _range($to);
+def range($to): 0 | _range($to);
+def repeat(f): def r: ., (f | r); r;
+def while(asked; update): def w: if asked then ., (update | w) else empty end; w;
+def until(asked; update): def u: if asked then . else update | u end; u;
+def values: select(. != null);
+def first: .[0];
+def last: .[-1];
+def last(f): reduce f as $x (null; $x);
+def sort_by(f): _sort_by(map([f]));
+def group_by(f): _group_by(map([f]));
+def to_entries: [keys[] as $k | {key: $k, value: .[$k]}];
+def from_entries: reduce .[] as $e ({}; . + {($e.key | tostring): $e.value});
+def with_entries(f): to_entries | map(f) | from_entries;
+"""
+
+fn emit(mut c: Plan, op: Int, a: Int, b: Int, d: Int) -> Int = {
+  let at = list.len(c.code)
+  list.push(c.code, op)
+  list.push(c.code, a)
+  list.push(c.code, b)
+  list.push(c.code, d)
+  at
+}
+
+fn aim(mut c: Plan, at: Int) -> Unit = {
+  c.code[at + 1] = list.len(c.code)
+}
+
+fn slot(mut c: Plan, n: Int) -> Int = {
+  let s = c.slots
+  c.slots = s + n
+  s
+}
+
+fn constant(mut c: Plan, v: J) -> Int = {
+  list.push(c.consts, v)
+  list.len(c.consts) - 1
+}
+
+fn compile(q: Q) -> Plan! = {
+  var c = Plan { code: [], consts: [], entry: [0], size: [0], args: [], slots: HEAD, known: [:] }
+  gen(c, q, Scope { names: [], level: 0 })!
+  let _ = emit(c, OUT, 0, 0, 0)
+  c.size[0] = c.slots
+  ok(c)
+}
+
+fn with_name(s: Scope, n: Name) -> Scope = Scope { names: [n] + s.names, level: s.level }
+
+fn gen(mut c: Plan, q: Q, s: Scope) -> Unit! = match q {
+  Here => ok(()),
+  Lit(v) => {
+    let _ = emit(c, LIT, constant(c, v), 0, 0)
+    ok(())
+  },
+  Pipe(a, b) => {
+    gen(c, a, s)!
+    gen(c, b, s)
+  },
+  Index(base, Lit(JStr(key))) => {
+    gen(c, base, s)!
+    let _ = emit(c, FIELD, constant(c, JStr(key)), 0, 0)
+    ok(())
+  },
+  Index(base, key) => {
+    let input = kept(c)
+    gen(c, base, s)!
+    let held = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, key, s)!
+    let _ = emit(c, INDEX, held, 0, 0)
+    ok(())
+  },
+  Slice(base, from, to) => {
+    let input = kept(c)
+    gen(c, base, s)!
+    let held = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, from ?? Lit(JNull), s)!
+    let low = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, to ?? Lit(JNull), s)!
+    let _ = emit(c, SLICE, held, low, 0)
+    ok(())
+  },
+  Each(base) => {
+    gen(c, base, s)!
+    let _ = emit(c, EACH, slot(c, 1), 0, 0)
+    ok(())
+  },
+  Everything => gen(c, Call("recurse", []), s),
+  Comma(a, b) => {
+    let input = kept(c)
+    let fork = emit(c, FORK, 0, 0, 0)
+    gen(c, a, s)!
+    let done = emit(c, JUMP, 0, 0, 0)
+    aim(c, fork)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, b, s)!
+    aim(c, done)
+    ok(())
+  },
+  Collect(none) => gen(c, Lit(syntax.EMPTY_LIST), s),
+  Collect(some(inner)) => {
+    let _ = emit(c, BEGIN, 0, 0, 0)
+    let fork = emit(c, FORK, 0, 0, 0)
+    gen(c, inner, s)!
+    let _ = emit(c, APPEND, 0, 0, 0)
+    aim(c, fork)
+    let _ = emit(c, END, 0, 0, 0)
+    ok(())
+  },
+  Build(entries) => {
+    let input = kept(c)
+    let n = list.len(entries)
+    let first = slot(c, 2 * n)
+    for (i, (key, value)) in list.enumerate(entries) {
+      let _ = emit(c, LOAD, input, 0, 0)
+      gen(c, key, s)!
+      let _ = emit(c, STORE, first + 2 * i, 0, 0)
+      let _ = emit(c, LOAD, input, 0, 0)
+      gen(c, value, s)!
+      let _ = emit(c, STORE, first + 2 * i + 1, 0, 0)
+    }
+    let _ = emit(c, OBJECT, first, n, 0)
+    ok(())
+  },
+  Neg(a) => {
+    gen(c, a, s)!
+    let _ = emit(c, NEG, 0, 0, 0)
+    ok(())
+  },
+  Math(op, a, b) => {
+    let input = kept(c)
+    gen(c, b, s)!
+    let held = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, a, s)!
+    let _ = emit(c, MATH, held, op_number(op), 0)
+    ok(())
+  },
+  Both(a, b) => gen(c, If(a, Pipe(b, Call("_truth", [])), Lit(JBool(false))), s),
+  Either(a, b) => gen(c, If(a, Lit(JBool(true)), Pipe(b, Call("_truth", []))), s),
+  If(asked, yes, no) => {
+    let input = kept(c)
+    gen(c, asked, s)!
+    let skip = emit(c, UNLESS, 0, 0, 0)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, yes, s)!
+    let done = emit(c, JUMP, 0, 0, 0)
+    aim(c, skip)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, no, s)!
+    aim(c, done)
+    ok(())
+  },
+  Default(a, b) => {
+    let input = kept(c)
+    let state = slot(c, 2)
+    let alt = emit(c, ALT, 0, state, 0)
+    gen(c, a, s)!
+    let _ = emit(c, ALT_TEST, state, 0, 0)
+    let done = emit(c, JUMP, 0, 0, 0)
+    aim(c, alt)
+    let _ = emit(c, ALT_ELSE, state, 0, 0)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, b, s)!
+    aim(c, done)
+    ok(())
+  },
+  Try(body, handler) => {
+    let state = slot(c, 1)
+    let attempt = emit(c, TRY, 0, state, 0)
+    gen(c, body, s)!
+    let _ = emit(c, TRY_END, state, 0, 0)
+    let done = emit(c, JUMP, 0, 0, 0)
+    aim(c, attempt)
+    match handler {
+      some(h) => gen(c, h, s)!,
+      none => {
+        let _ = emit(c, BACK, 0, 0, 0)
+      },
+    }
+    aim(c, done)
+    ok(())
+  },
+  Var(name) => match find_var(s, name) {
+    some((up, at)) => {
+      let _ = emit(c, VAR, at, up, 0)
+      ok(())
+    },
+    none => err("$${name} is not defined"),
+  },
+  Let(source, name, body) => {
+    let input = kept(c)
+    gen(c, source, s)!
+    let held = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, body, with_name(s, IsVar(name, s.level, held)))
+  },
+  Reduce(source, name, init, update) => {
+    let input = kept(c)
+    gen(c, init, s)!
+    let acc = kept(c)
+    let fork = emit(c, FORK, 0, 0, 0)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, source, s)!
+    let held = kept(c)
+    let _ = emit(c, TAKE, acc, 0, 0)
+    gen(c, update, with_name(s, IsVar(name, s.level, held)))!
+    let _ = emit(c, STORE, acc, 0, 0)
+    let _ = emit(c, BACK, 0, 0, 0)
+    aim(c, fork)
+    let _ = emit(c, TAKE, acc, 0, 0)
+    ok(())
+  },
+  Foreach(source, name, init, update, extract) => {
+    let input = kept(c)
+    gen(c, init, s)!
+    let acc = kept(c)
+    let _ = emit(c, LOAD, input, 0, 0)
+    gen(c, source, s)!
+    let held = kept(c)
+    let inner = with_name(s, IsVar(name, s.level, held))
+    let _ = emit(c, LOAD, acc, 0, 0)
+    gen(c, update, inner)!
+    let _ = emit(c, STORE, acc, 0, 0)
+    gen(c, extract ?? Here, inner)
+  },
+  Text(parts) => {
+    let input = kept(c)
+    let first = slot(c, list.len(parts))
+    for (i, part) in list.enumerate(parts) {
+      let _ = emit(c, LOAD, input, 0, 0)
+      gen(c, part, s)!
+      let _ = emit(c, STORE, first + i, 0, 0)
+    }
+    let _ = emit(c, TEXT, first, list.len(parts), 0)
+    ok(())
+  },
+  Def(name, params, body, rest) => {
+    let id = declare(c)
+    let inner = with_name(s, IsFn(name, list.len(params), id, s.level))
+    function(c, id, params, body, inner)!
+    gen(c, rest, inner)
+  },
+  Call(name, args) => call(c, name, args, s),
+}
+
+fn kept(mut c: Plan) -> Int = {
+  let at = slot(c, 1)
+  let _ = emit(c, STORE, at, 0, 0)
+  at
+}
+
+fn op_number(op: String) -> Int = list.index_of(["==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"], op) ?? 0
+
+fn find_var(s: Scope, name: String) -> (Int, Int)? = s.names |> list.find_map((n) => match n {
+  IsVar(v, level, at) => if v == name then some((s.level - level, at)) else none,
+  _ => none,
+})
+
+fn declare(mut c: Plan) -> Int = {
+  list.push(c.entry, 0)
+  list.push(c.size, 0)
+  list.len(c.entry) - 1
+}
+
+// The body goes where it is defined, behind a jump. A filter parameter takes
+// two slots: which function it is and the frame it runs in.
+fn function(mut c: Plan, id: Int, params: List[String], body: Q, s: Scope) -> Unit! = {
+  let over = emit(c, JUMP, 0, 0, 0)
+  c.entry[id] = list.len(c.code)
+  let outer = c.slots
+  c.slots = HEAD
+  let level = s.level + 1
+  var inner = Scope { names: s.names, level: level }
+  var whole = body
+  for p in params {
+    let at = slot(c, 2)
+    let plain = string.strip_prefix(p, "$") ?? p
+    inner = with_name(inner, IsArg(plain, level, at))
+  }
+  for p in list.reverse(params) {
+    match string.strip_prefix(p, "$") {
+      some(plain) => {
+        whole = Let(Call(plain, []), plain, whole)
+      },
+      none => (),
+    }
+  }
+  gen(c, whole, inner)!
+  let _ = emit(c, RETURN, 0, 0, 0)
+  tail_calls(c, c.entry[id])
+  c.size[id] = c.slots
+  c.slots = outer
+  aim(c, over)
+  ok(())
+}
+
+// A call whose next instruction, past any jumps, is a return needs no frame of its caller.
+fn tail_calls(mut c: Plan, from: Int) -> Unit = {
+  var at = from
+  while at < list.len(c.code) {
+    if c.code[at] == CALL then {
+      var next = at + 4
+      while c.code[next] == JUMP {
+        next = c.code[next + 1]
+      }
+      if c.code[next] == RETURN then c.code[at] = TAIL
+    }
+    at = at + 4
+  }
+}
+
+fn call(mut c: Plan, name: String, args: List[Q], s: Scope) -> Unit! = {
+  let n = list.len(args)
+  let found = s.names |> list.find((x) => match x {
+    IsFn(f, arity, _, _) => f == name and arity == n,
+    IsArg(f, _, _) => f == name and n == 0,
+    _ => false,
+  })
+  match found {
+    some(IsFn(_, _, id, level)) => invoke(c, id, s.level - level, args, s),
+    some(IsArg(_, level, at)) => {
+      let _ = emit(c, ENTER, at, s.level - level, 0)
+      ok(())
+    },
+    _ => built_in(c, name, args, s),
+  }
+}
+
+// Each argument is either a filter of its own (0, function, 0) or a parameter
+// handed on (1, slot, frames up).
+fn invoke(mut c: Plan, id: Int, up: Int, args: List[Q], s: Scope) -> Unit! = {
+  var passed: List[Int] = []
+  for a in args {
+    match handed_on(a, s) {
+      some((level, at)) => {
+        list.push(passed, 1)
+        list.push(passed, at)
+        list.push(passed, s.level - level)
+      },
+      none => {
+        let f = declare(c)
+        function(c, f, [], a, s)!
+        list.push(passed, 0)
+        list.push(passed, f)
+        list.push(passed, 0)
+      },
+    }
+  }
+  let table = list.len(c.args)
+  list.push(c.args, list.len(args))
+  for x in passed {
+    list.push(c.args, x)
+  }
+  let _ = emit(c, CALL, id, up, table)
+  ok(())
+}
+
+fn handed_on(a: Q, s: Scope) -> (Int, Int)? = match a {
+  Call(name, []) => {
+    let found = s.names |> list.find((x) => match x {
+      IsFn(f, arity, _, _) => f == name and arity == 0,
+      IsArg(f, _, _) => f == name,
+      _ => false,
+    })
+    match found {
+      some(IsArg(_, level, at)) => some((level, at)),
+      _ => none,
+    }
+  },
+  _ => none,
+}
+
+fn native_one(mut c: Plan, op: Int, name: Int, arg: Q, s: Scope) -> Unit! = {
+  let input = kept(c)
+  gen(c, arg, s)!
+  let held = kept(c)
+  let _ = emit(c, LOAD, input, 0, 0)
+  let _ = emit(c, op, name, held, 0)
+  ok(())
+}
+
+fn built_in(mut c: Plan, name: String, args: List[Q], s: Scope) -> Unit! = match (name, args) {
+  ("empty", []) => {
+    let _ = emit(c, BACK, 0, 0, 0)
+    ok(())
+  },
+  ("_truth", []) => {
+    let _ = emit(c, TRUTH, 0, 0, 0)
+    ok(())
+  },
+  ("error", []) => {
+    let _ = emit(c, RAISE, 0, 0, 0)
+    ok(())
+  },
+  ("error", [a]) => {
+    gen(c, a, s)!
+    let _ = emit(c, RAISE, 0, 0, 0)
+    ok(())
+  },
+  ("select", [f]) => gen(c, If(f, Here, Call("empty", [])), s),
+  ("map", [f]) => gen(c, Collect(some(Pipe(Each(Here), f))), s),
+  ("first", [f]) => {
+    let mark = slot(c, 1)
+    let _ = emit(c, MARK, mark, 0, 0)
+    gen(c, f, s)!
+    let _ = emit(c, CUT, mark, 0, 0)
+    ok(())
+  },
+  ("_range", [to]) => {
+    let from = kept(c)
+    gen(c, to, s)!
+    let _ = emit(c, RANGE, from, slot(c, 1), 0)
+    ok(())
+  },
+  _ => named_native(c, name, args, s),
+}
+
+fn named_native(mut c: Plan, name: String, args: List[Q], s: Scope) -> Unit! = match args {
+  [] if list.contains(ops.PLAIN, name) => {
+    let _ = emit(c, PLAIN, constant(c, JStr(name)), 0, 0)
+    ok(())
+  },
+  [a] if list.contains(ops.WITH_ONE, name) => native_one(c, WITH_ONE, constant(c, JStr(name)), a, s),
+  _ => from_prelude(c, name, args, s),
+}
+
+fn from_prelude(mut c: Plan, name: String, args: List[Q], s: Scope) -> Unit! = {
+  let key = "${name}/${list.len(args)}"
+  match map.get(c.known, key) {
+    some(id) => invoke(c, id, s.level, args, s),
+    none => match written(syntax.parse(PRELUDE + ".")!, name, list.len(args)) {
+      some((params, body)) => {
+        let id = declare(c)
+        c.known[key] = id
+        function(c, id, params, body, Scope { names: [], level: 0 })!
+        invoke(c, id, s.level, args, s)
+      },
+      none => err("${key} is not defined"),
+    },
+  }
+}
+
+fn written(q: Q, name: String, arity: Int) -> (List[String], Q)? = match q {
+  Def(n, params, body, rest) => if n == name and list.len(params) == arity then some((params, body)) else written(rest, name, arity),
+  _ => none,
+}

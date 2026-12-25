@@ -1,0 +1,475 @@
+// Runs a plan. Everything the machine needs to come back to a fork is five
+// integers: its kind, where to go on, the frame, the top of the slots and how
+// many lists were being collected.
+import io
+import self.data.{J, JNull, JBool, JNum, JStr, JArr}
+import self.data
+import self.ops
+import self.ops.{Stop, Raised}
+import self.plan.{Plan}
+
+type Style = { indent: Int, raw: Bool }
+
+// Results not yet written to stdout, and how many they are.
+type Output = { text: String, count: Int }
+
+fn no_output() -> Output = Output { text: "", count: 0 }
+
+effect fn flush(mut out: Output) -> Unit = {
+  io.write(io.stdout()!, bytes.from_string(out.text))!
+  string.clear(out.text)
+  out.count = 0
+}
+
+let FORK_SIZE = 5
+let PLAIN_FORK = 0
+let CATCHES = 1
+let LEFT = 2
+let ELSE = 3
+let FLUSH_EVERY = 256
+
+fn write_out(mut out: Output, v: J, style: Style) -> Unit = {
+  match v {
+    JStr(s) if style.raw => string.push(out.text, s),
+    _ => data.write(out.text, v, style.indent, 0),
+  }
+  string.push(out.text, "\n")
+  out.count = out.count + 1
+}
+
+fn push_fork(mut forks: List[Int], kind: Int, pc: Int, frame: Int, top: Int, lists: Int) -> Unit = {
+  list.push(forks, kind)
+  list.push(forks, pc)
+  list.push(forks, frame)
+  list.push(forks, top)
+  list.push(forks, lists)
+}
+
+fn drop_to(mut forks: List[Int], n: Int) -> Unit = {
+  while list.len(forks) > n {
+    let _ = list.pop(forks)
+  }
+}
+
+fn grow(mut slots: List[J], mut marks: List[Int], top: Int) -> Unit = {
+  while list.len(marks) < top {
+    list.push(slots, JNull)
+    list.push(marks, 0)
+  }
+}
+
+fn outward(marks: List[Int], frame: Int, up: Int) -> Int = {
+  var f = frame
+  for _ in 0..<up {
+    f = marks[f + 2]
+  }
+  f
+}
+
+fn protected(forks: List[Int]) -> Int = {
+  let n = list.len(forks)
+  if n == 0 then 0 else forks[n - 2]
+}
+
+// The first error nothing caught, if any.
+effect fn run(p: Plan, input: J, style: Style, mut out: Output) -> J? = {
+  var slots: List[J] = []
+  var marks: List[Int] = []
+  var forks: List[Int] = []
+  var lists: List[List[J]] = []
+  var frame = 0
+  var top = p.size[0]
+  grow(slots, marks, top)
+  var pc = 0
+  var cur = input
+  var thrown: J? = none
+  var failed: J? = none
+  var back = false
+  var going = true
+  while going {
+    let a = p.code[pc + 1]
+    let b = p.code[pc + 2]
+    match p.code[pc] {
+      0 => {
+        write_out(out, cur, style)
+        if out.count >= FLUSH_EVERY then flush(out)!
+        back = true
+      },
+      1 => {
+        back = true
+      },
+      2 => {
+        cur = p.consts[a]
+        pc = pc + 4
+      },
+      3 => {
+        slots[frame + a] = cur
+        pc = pc + 4
+      },
+      4 => {
+        cur = slots[frame + a]
+        pc = pc + 4
+      },
+      5 => {
+        push_fork(forks, PLAIN_FORK, a, frame, top, list.len(lists))
+        pc = pc + 4
+      },
+      6 => {
+        pc = a
+      },
+      7 => {
+        pc = if data.truthy(cur) then pc + 4 else a
+      },
+      8 => {
+        match ops.index(cur, p.consts[a]) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      9 => {
+        match ops.index(slots[frame + a], cur) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      10 => {
+        match ops.children(cur) {
+          ok(xs) => {
+            slots[frame + a] = JArr(xs)
+            marks[frame + a] = 0
+            pc = pc + 4
+            if list.is_empty(xs) then back = true
+            else {
+              if list.len(xs) > 1 then push_fork(forks, PLAIN_FORK, -pc, frame, top, list.len(lists))
+              cur = xs[0]
+            }
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      12 => {
+        list.push(lists, [])
+        pc = pc + 4
+      },
+      13 => {
+        list.push(lists[list.len(lists) - 1], cur)
+        back = true
+      },
+      14 => {
+        cur = JArr(list.pop(lists) ?? [])
+        pc = pc + 4
+      },
+      15 => {
+        match ops.calculate(b, cur, slots[frame + a]) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      16 => {
+        marks[frame + b] = list.len(forks)
+        push_fork(forks, CATCHES, a, frame, top, list.len(lists))
+        pc = pc + 4
+      },
+      17 => {
+        leave(forks, marks[frame + a], frame, top, list.len(lists))
+        pc = pc + 4
+      },
+      18 => {
+        let base = int.max(top, protected(forks))
+        let home = outward(marks, frame, b)
+        top = base + p.size[a]
+        grow(slots, marks, top)
+        pass(p, marks, frame, base, p.code[pc + 3])
+        marks[base] = pc + 4
+        marks[base + 1] = frame
+        marks[base + 2] = home
+        frame = base
+        pc = p.entry[a]
+      },
+      19 => {
+        let owner = outward(marks, frame, b)
+        let f = marks[owner + a]
+        let base = int.max(top, protected(forks))
+        top = base + p.size[f]
+        grow(slots, marks, top)
+        marks[base] = pc + 4
+        marks[base + 1] = frame
+        marks[base + 2] = marks[owner + a + 1]
+        frame = base
+        pc = p.entry[f]
+      },
+      20 => {
+        let base = frame
+        pc = marks[base]
+        frame = marks[base + 1]
+        if base >= protected(forks) then top = base
+      },
+      21 => {
+        cur = slots[outward(marks, frame, b) + a]
+        pc = pc + 4
+      },
+      22 => {
+        match ops.assembled(slots, frame + a, b) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      23 => {
+        cur = slots[frame + a]
+        slots[frame + a] = JNull
+        pc = pc + 4
+      },
+      24 => {
+        match ops.plain(ops.as_text(p.consts[a]), cur) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      25 => {
+        match ops.with_one(ops.as_text(p.consts[a]), cur, slots[frame + b]) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      26 => {
+        match (slots[frame + a], cur) {
+          (JNum(from), JNum(to)) => {
+            slots[frame + b] = cur
+            pc = pc + 4
+            if from < to then {
+              slots[frame + a] = JNum(from + 1.0)
+              if from + 1.0 < to then push_fork(forks, PLAIN_FORK, -pc, frame, top, list.len(lists))
+              cur = JNum(from)
+            } else back = true
+          },
+          _ => {
+            thrown = some(JStr("Range bounds must be numeric"))
+          },
+        }
+      },
+      28 => {
+        match ops.slice(slots[frame + a], slots[frame + b], cur) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      29 => {
+        var text = ""
+        for i in 0..<b {
+          string.push(text, ops.as_text(slots[frame + a + i]))
+        }
+        cur = JStr(text)
+        pc = pc + 4
+      },
+      30 => {
+        marks[frame + b] = list.len(forks)
+        marks[frame + b + 1] = 0
+        push_fork(forks, ELSE, a, frame, top, list.len(lists))
+        pc = pc + 4
+      },
+      31 => {
+        if data.truthy(cur) then {
+          marks[frame + a + 1] = 1
+          leave(forks, marks[frame + a], frame, top, list.len(lists))
+          pc = pc + 4
+        } else back = true
+      },
+      32 => {
+        if marks[frame + a + 1] == 1 then back = true else pc = pc + 4
+      },
+      33 => {
+        match ops.negated(cur) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      34 => {
+        thrown = some(cur)
+      },
+      35 => {
+        let yes = data.truthy(cur)
+        cur = JBool(yes)
+        pc = pc + 4
+      },
+      36 => {
+        drop_to(forks, marks[frame + a])
+        pc = pc + 4
+      },
+      37 => {
+        marks[frame + a] = list.len(forks)
+        pc = pc + 4
+      },
+      _ => {
+        // A tail call: the callee goes back where this frame would have.
+        let table = p.code[pc + 3]
+        let home = outward(marks, frame, b)
+        let reuse = frame >= protected(forks) and home != frame and hands_on_only(p, table)
+        let to = marks[frame]
+        let whose = marks[frame + 1]
+        let base = int.max(top, protected(forks))
+        grow(slots, marks, base + p.size[a])
+        pass(p, marks, frame, base, table)
+        if reuse then {
+          for i in 0..<(2 * p.args[table]) {
+            marks[frame + 3 + i] = marks[base + 3 + i]
+          }
+          top = frame + p.size[a]
+        } else {
+          frame = base
+          top = base + p.size[a]
+        }
+        marks[frame] = to
+        marks[frame + 1] = whose
+        marks[frame + 2] = home
+        pc = p.entry[a]
+      },
+    }
+    if option.is_some(thrown) then {
+      let at = catcher(forks)
+      if at < 0 then {
+        failed = thrown
+        going = false
+      } else {
+        cur = thrown ?? JNull
+        pc = forks[at + 1]
+        frame = forks[at + 2]
+        top = forks[at + 3]
+        cut_lists(lists, forks[at + 4])
+        drop_to(forks, at)
+      }
+      thrown = none
+      back = false
+    }
+    while back {
+      let n = list.len(forks)
+      if n == 0 then {
+        going = false
+        back = false
+      } else {
+        let kind = forks[n - 5]
+        let to = forks[n - 4]
+        if kind == PLAIN_FORK or kind == ELSE then {
+          frame = forks[n - 3]
+          top = forks[n - 2]
+          cut_lists(lists, forks[n - 1])
+          back = false
+          if to >= 0 then {
+            drop_to(forks, n - FORK_SIZE)
+            pc = to
+          } else {
+            // The fork of a loop: its next item goes where the first one went.
+            pc = -to
+            let at = frame + p.code[pc - 3]
+            if p.code[pc - 4] == 10 then {
+              let i = marks[at] + 1
+              marks[at] = i
+              match slots[at] {
+                JArr(xs) => {
+                  if i + 1 >= list.len(xs) then drop_to(forks, n - FORK_SIZE)
+                  cur = xs[i]
+                },
+                _ => (),
+              }
+            } else match (slots[at], slots[frame + p.code[pc - 2]]) {
+              (JNum(i), JNum(end)) => {
+                if i + 1.0 >= end then drop_to(forks, n - FORK_SIZE)
+                slots[at] = JNum(i + 1.0)
+                cur = JNum(i)
+              },
+              _ => (),
+            }
+          }
+        } else drop_to(forks, n - FORK_SIZE)
+      }
+    }
+  }
+  failed
+}
+
+// Past the end of a `try`: with nothing left to come back to, its fork goes;
+// otherwise a note says that errors from here on are not for it.
+fn leave(mut forks: List[Int], at: Int, frame: Int, top: Int, lists: Int) -> Unit =
+  if list.len(forks) == at + FORK_SIZE then drop_to(forks, at)
+  else push_fork(forks, LEFT, at, frame, top, lists)
+
+fn catcher(forks: List[Int]) -> Int = {
+  var at = list.len(forks) - FORK_SIZE
+  var found = false
+  while at >= 0 and not found {
+    let kind = forks[at]
+    if kind == CATCHES or kind == ELSE then found = true
+    else if kind == LEFT then at = forks[at + 1] - FORK_SIZE
+    else at = at - FORK_SIZE
+  }
+  if found then at else -1
+}
+
+fn cut_lists(mut lists: List[List[J]], n: Int) -> Unit = {
+  while list.len(lists) > n {
+    let _ = list.pop(lists)
+  }
+}
+
+fn hands_on_only(p: Plan, table: Int) -> Bool = {
+  var fine = true
+  for i in 0..<p.args[table] {
+    if p.args[table + 1 + 3 * i] == 0 then fine = false
+  }
+  fine
+}
+
+fn pass(p: Plan, mut marks: List[Int], frame: Int, base: Int, table: Int) -> Unit = {
+  for i in 0..<p.args[table] {
+    let at = table + 1 + 3 * i
+    if p.args[at] == 0 then {
+      marks[base + 3 + 2 * i] = p.args[at + 1]
+      marks[base + 4 + 2 * i] = frame
+    } else {
+      let owner = outward(marks, frame, p.args[at + 2])
+      marks[base + 3 + 2 * i] = marks[owner + p.args[at + 1]]
+      marks[base + 4 + 2 * i] = marks[owner + p.args[at + 1] + 1]
+    }
+  }
+}

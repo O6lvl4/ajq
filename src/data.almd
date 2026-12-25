@@ -1,0 +1,400 @@
+// JSON values as jq sees them: reading, writing and ordering.
+
+type J =
+  | JNull
+  | JBool(Bool)
+  | JNum(Float)
+  | JStr(String)
+  | JArr(List[J])
+  | JObj(Map[String, J])
+
+let MAX_DEPTH = 10000
+
+fn is_space(c: Int) -> Bool = c == 32 or c == 10 or c == 13 or c == 9
+
+fn skip_space(b: Bytes, mut p: Int) -> Unit = {
+  let n = bytes.len(b)
+  while p < n and is_space(b[p]) {
+    p = p + 1
+  }
+}
+
+fn at_word(b: Bytes, p: Int, word: Bytes) -> Bool = {
+  let n = bytes.len(word)
+  if p + n > bytes.len(b) then false
+  else {
+    var i = 0
+    while i < n and b[p + i] == word[i] {
+      i = i + 1
+    }
+    i == n
+  }
+}
+
+fn keyword(b: Bytes, mut p: Int, word: String, v: J) -> J! = {
+  if at_word(b, p, bytes.from_string(word)) then {
+    p = p + string.byte_len(word)
+    ok(v)
+  } else err("Invalid literal at offset ${p}")
+}
+
+fn is_number_byte(c: Int) -> Bool = (c >= 48 and c <= 57) or c == 46 or c == 45 or c == 43 or c == 101 or c == 69
+
+fn read_number(b: Bytes, mut p: Int) -> J! = {
+  let n = bytes.len(b)
+  let start = p
+  let negative = b[p] == 45
+  if negative then p = p + 1
+  var whole = 0
+  while p < n and b[p] >= 48 and b[p] <= 57 {
+    whole = int.wrap_add(int.wrap_mul(whole, 10), b[p] - 48)
+    p = p + 1
+  }
+  if p - start < 16 and (p >= n or not is_number_byte(b[p])) and p > start + (if negative then 1 else 0) then
+    ok(JNum(if negative then -float.from(whole) else float.from(whole)))
+  else {
+    while p < n and is_number_byte(b[p]) {
+      p = p + 1
+    }
+    let text = bytes.to_string_lossy(bytes.slice(b, start, p))
+    match float.parse(text) {
+      ok(x) => ok(JNum(x)),
+      err(_) => err("Invalid numeric literal at offset ${start}"),
+    }
+  }
+}
+
+fn hex_digit(c: Int) -> Int =
+  if c >= 48 and c <= 57 then c - 48
+  else if c >= 97 and c <= 102 then c - 87
+  else if c >= 65 and c <= 70 then c - 55
+  else -1
+
+fn read_hex4(b: Bytes, p: Int) -> Int = {
+  if p + 4 > bytes.len(b) then -1
+  else {
+    var out = 0
+    for i in 0..<4 {
+      let d = hex_digit(b[p + i])
+      out = if d < 0 or out < 0 then -1 else out * 16 + d
+    }
+    out
+  }
+}
+
+fn char_text(code: Int) -> String = string.from_codepoint(code) ?? "\u{FFFD}"
+
+fn read_unicode(b: Bytes, mut p: Int) -> String! = {
+  let high = read_hex4(b, p)
+  if high < 0 then err("Invalid escape at offset ${p}")
+  else {
+    p = p + 4
+    let paired = high >= 55296 and high < 56320 and p + 6 <= bytes.len(b) and b[p] == 92 and b[p + 1] == 117
+    let low = if paired then read_hex4(b, p + 2) else -1
+    if low >= 56320 and low < 57344 then {
+      p = p + 6
+      ok(char_text(65536 + (high - 55296) * 1024 + (low - 56320)))
+    } else ok(char_text(high))
+  }
+}
+
+fn escape_text(c: Int) -> String? = match c {
+  34 => some("\""),
+  92 => some("\\"),
+  47 => some("/"),
+  98 => some("\x08"),
+  102 => some("\x0c"),
+  110 => some("\n"),
+  114 => some("\r"),
+  116 => some("\t"),
+  _ => none,
+}
+
+// Reads a string whose opening quote is at p.
+fn read_string(b: Bytes, mut p: Int) -> String! = {
+  let n = bytes.len(b)
+  p = p + 1
+  var start = p
+  while p < n and b[p] != 34 and b[p] != 92 {
+    p = p + 1
+  }
+  var out = bytes.to_string_lossy(bytes.slice(b, start, p))
+  while p < n and b[p] != 34 {
+    p = p + 1
+    if p >= n then return_unfinished()!
+    if b[p] == 117 then {
+      p = p + 1
+      string.push(out, read_unicode(b, p)!)
+    } else {
+      match escape_text(b[p]) {
+        some(t) => string.push(out, t),
+        none => return_bad_escape(p)!,
+      }
+      p = p + 1
+    }
+    start = p
+    while p < n and b[p] != 34 and b[p] != 92 {
+      p = p + 1
+    }
+    string.push(out, bytes.to_string_lossy(bytes.slice(b, start, p)))
+  }
+  if p >= n then return_unfinished()!
+  p = p + 1
+  ok(out)
+}
+
+fn return_unfinished() -> Unit! = err("Unfinished string")
+
+fn return_bad_escape(p: Int) -> Unit! = err("Invalid escape at offset ${p}")
+
+fn read_array(b: Bytes, mut p: Int, depth: Int) -> J! = {
+  var out: List[J] = []
+  p = p + 1
+  skip_space(b, p)
+  if p < bytes.len(b) and b[p] == 93 then {
+    p = p + 1
+    ok(JArr(out))
+  } else {
+    var open = true
+    while open {
+      list.push(out, read_value(b, p, depth + 1)!)
+      open = more_items(b, p, 93)!
+    }
+    ok(JArr(out))
+  }
+}
+
+// After an item: true past a comma, false past the closing byte.
+fn more_items(b: Bytes, mut p: Int, close: Int) -> Bool! = {
+  skip_space(b, p)
+  if p >= bytes.len(b) then err("Unfinished JSON term")
+  else {
+    let c = b[p]
+    p = p + 1
+    if c == 44 then ok(true)
+    else if c == close then ok(false)
+    else err("Expected separator between values at offset ${p - 1}")
+  }
+}
+
+fn read_object(b: Bytes, mut p: Int, depth: Int) -> J! = {
+  var out: Map[String, J] = [:]
+  p = p + 1
+  skip_space(b, p)
+  if p < bytes.len(b) and b[p] == 125 then {
+    p = p + 1
+    ok(JObj(out))
+  } else {
+    var open = true
+    while open {
+      skip_space(b, p)
+      if p >= bytes.len(b) or b[p] != 34 then bad_key(p)!
+      let key = read_string(b, p)!
+      skip_space(b, p)
+      if p >= bytes.len(b) or b[p] != 58 then bad_key(p)!
+      p = p + 1
+      out[key] = read_value(b, p, depth + 1)!
+      open = more_items(b, p, 125)!
+    }
+    ok(JObj(out))
+  }
+}
+
+fn bad_key(p: Int) -> Unit! = err("Objects must consist of key:value pairs at offset ${p}")
+
+fn read_value(b: Bytes, mut p: Int, depth: Int) -> J! = {
+  skip_space(b, p)
+  if p >= bytes.len(b) then err("Unfinished JSON term")
+  else if depth > MAX_DEPTH then err("Exceeds depth limit for parsing")
+  else {
+    let c = b[p]
+    if c == 123 then read_object(b, p, depth)
+    else if c == 91 then read_array(b, p, depth)
+    else if c == 34 then ok(JStr(read_string(b, p)!))
+    else if c == 45 or (c >= 48 and c <= 57) then read_number(b, p)
+    else if c == 116 then keyword(b, p, "true", JBool(true))
+    else if c == 102 then keyword(b, p, "false", JBool(false))
+    else if c == 110 then keyword(b, p, "null", JNull)
+    else err("Invalid literal at offset ${p}")
+  }
+}
+
+fn number_text(x: Float) -> String =
+  if float.is_nan(x) then "null"
+  else if float.is_infinite(x) then (if x > 0.0 then "1.7976931348623157e+308" else "-1.7976931348623157e+308")
+  else if float.abs(x) < 1.0e17 and float.trunc(x) == x then (if x == 0.0 and float.to_bits(x) != 0 then "-0" else int.to_string(int.from(x)))
+  else float.to_string(x)
+
+let HEX = "0123456789abcdef"
+
+fn needs_escape(c: Int) -> Bool = c < 32 or c == 34 or c == 92 or c == 127
+
+fn write_string(mut out: String, s: String) -> Unit = {
+  let b = bytes.from_string(s)
+  let n = bytes.len(b)
+  var i = 0
+  while i < n and not needs_escape(b[i]) {
+    i = i + 1
+  }
+  string.push(out, "\"")
+  if i == n then string.push(out, s) else write_escaped(out, b)
+  string.push(out, "\"")
+}
+
+fn write_escaped(mut out: String, b: Bytes) -> Unit = {
+  let n = bytes.len(b)
+  var start = 0
+  for i in 0..<n {
+    if needs_escape(b[i]) then {
+      string.push(out, bytes.to_string_lossy(bytes.slice(b, start, i)))
+      string.push(out, escaped(b[i]))
+      start = i + 1
+    }
+  }
+  string.push(out, bytes.to_string_lossy(bytes.slice(b, start, n)))
+}
+
+fn escaped(c: Int) -> String = match c {
+  34 => "\\\"",
+  92 => "\\\\",
+  8 => "\\b",
+  12 => "\\f",
+  10 => "\\n",
+  13 => "\\r",
+  9 => "\\t",
+  _ => "\\u00" + (string.get(HEX, c / 16) ?? "0") + (string.get(HEX, c % 16) ?? "0"),
+}
+
+fn new_line(mut out: String, indent: Int, depth: Int) -> Unit = {
+  if indent > 0 then {
+    string.push(out, "\n")
+    string.push(out, string.repeat(" ", indent * depth))
+  }
+}
+
+// indent 0 writes the value on one line.
+fn write(mut out: String, v: J, indent: Int, depth: Int) -> Unit = match v {
+  JNull => string.push(out, "null"),
+  JBool(x) => string.push(out, if x then "true" else "false"),
+  JNum(x) => string.push(out, number_text(x)),
+  JStr(s) => write_string(out, s),
+  JArr(xs) => {
+    string.push(out, "[")
+    var first = true
+    for x in xs {
+      if not first then string.push(out, ",")
+      first = false
+      new_line(out, indent, depth + 1)
+      write(out, x, indent, depth + 1)
+    }
+    if not first then new_line(out, indent, depth)
+    string.push(out, "]")
+  },
+  JObj(m) => {
+    string.push(out, "{")
+    var first = true
+    for (k, x) in m {
+      if not first then string.push(out, ",")
+      first = false
+      new_line(out, indent, depth + 1)
+      write_string(out, k)
+      string.push(out, if indent > 0 then ": " else ":")
+      write(out, x, indent, depth + 1)
+    }
+    if not first then new_line(out, indent, depth)
+    string.push(out, "}")
+  },
+}
+
+fn compact(v: J) -> String = {
+  var out = ""
+  write(out, v, 0, 0)
+  out
+}
+
+fn kind(v: J) -> String = match v {
+  JNull => "null",
+  JBool(_) => "boolean",
+  JNum(_) => "number",
+  JStr(_) => "string",
+  JArr(_) => "array",
+  JObj(_) => "object",
+}
+
+fn truthy(v: J) -> Bool = match v {
+  JNull => false,
+  JBool(x) => x,
+  _ => true,
+}
+
+fn rank(v: J) -> Int = match v {
+  JNull => 0,
+  JBool(x) => if x then 2 else 1,
+  JNum(_) => 3,
+  JStr(_) => 4,
+  JArr(_) => 5,
+  JObj(_) => 6,
+}
+
+fn order_numbers(a: Float, b: Float) -> Int = if a < b or float.is_nan(a) then -1 else if a == b then 0 else 1
+
+fn order_lists(xs: List[J], ys: List[J]) -> Int = {
+  let n = int.min(list.len(xs), list.len(ys))
+  var i = 0
+  var c = 0
+  while i < n and c == 0 {
+    c = order(xs[i], ys[i])
+    i = i + 1
+  }
+  if c != 0 then c else int.compare(list.len(xs), list.len(ys))
+}
+
+fn order_objects(a: Map[String, J], b: Map[String, J]) -> Int = {
+  let ka = list.sort(map.keys(a))
+  let kb = list.sort(map.keys(b))
+  let by_keys = order_lists(list.map(ka, (k) => JStr(k)), list.map(kb, (k) => JStr(k)))
+  if by_keys != 0 then by_keys
+  else order_lists(list.map(ka, (k) => map.get(a, k) ?? JNull), list.map(ka, (k) => map.get(b, k) ?? JNull))
+}
+
+fn order(a: J, b: J) -> Int = match (a, b) {
+  (JNum(x), JNum(y)) => order_numbers(x, y),
+  (JStr(x), JStr(y)) => string.compare(x, y),
+  (JArr(x), JArr(y)) => order_lists(x, y),
+  (JObj(x), JObj(y)) => order_objects(x, y),
+  _ => int.compare(rank(a), rank(b)),
+}
+
+fn numbers(xs: List[J]) -> List[Float]? = {
+  var out: List[Float] = []
+  for x in xs {
+    match x {
+      JNum(n) if not float.is_nan(n) => list.push(out, n),
+      _ => (),
+    }
+  }
+  if list.len(out) == list.len(xs) then some(out) else none
+}
+
+fn strings(xs: List[J]) -> List[String]? = {
+  var out: List[String] = []
+  for x in xs {
+    match x {
+      JStr(s) => list.push(out, s),
+      _ => (),
+    }
+  }
+  if list.len(out) == list.len(xs) then some(out) else none
+}
+
+// The positions of `xs` in order; equal ones keep theirs.
+fn sorted_positions(xs: List[J]) -> List[Int] = {
+  let all = list.range(0, list.len(xs))
+  match numbers(xs) {
+    some(ns) => list.sort_with(all, (i, j) => order_numbers(ns[i], ns[j])),
+    none => match strings(xs) {
+      some(ss) => list.sort_with(all, (i, j) => string.compare(ss[i], ss[j])),
+      none => list.sort_with(all, (i, j) => order(xs[i], xs[j])),
+    },
+  }
+}

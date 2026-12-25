@@ -1,0 +1,8 @@
+[package]
+name = "ajq"
+version = "0.0.1"
+
+[permissions]
+allow = ["IO.stdin", "IO.stdout", "IO.stderr", "Env.read", "FS.read", "Abort"]
+fs = { read = ["*"] }
+env = []

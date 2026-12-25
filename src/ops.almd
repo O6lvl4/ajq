@@ -1,0 +1,324 @@
+// What each jq operator and native function does to values. No control flow.
+import self.data.{J, JNull, JBool, JNum, JStr, JArr, JObj}
+import self.data
+
+type Stop = | Raised(J)
+
+fn raise(message: String) -> J!Stop = err(Raised(JStr(message)))
+
+fn as_text(v: J) -> String = match v {
+  JStr(s) => s,
+  other => data.compact(other),
+}
+
+fn described(v: J) -> String = {
+  let s = data.compact(v)
+  let short = if string.byte_len(s) > 11 then string.take(s, 10) + "..." else s
+  "${data.kind(v)} (${short})"
+}
+
+fn index(v: J, key: J) -> J!Stop = match (v, key) {
+  (JObj(m), JStr(k)) => ok(map.get(m, k) ?? JNull),
+  (JArr(xs), JNum(n)) => {
+    let i = int.from_saturating(float.floor(n))
+    ok(list.get(xs, if i < 0 then i + list.len(xs) else i) ?? JNull)
+  },
+  (JNull, JStr(_)) => ok(JNull),
+  (JNull, JNum(_)) => ok(JNull),
+  (JNull, JNull) => ok(JNull),
+  (_, JStr(k)) => err(Raised(JStr("Cannot index ${data.kind(v)} with \"${k}\""))),
+  _ => err(Raised(JStr("Cannot index ${data.kind(v)} with ${data.kind(key)}"))),
+}
+
+fn edge(at: J, size: Int, missing: Int, up: Bool) -> Int!Stop = match at {
+  JNull => ok(missing),
+  JNum(n) => {
+    let i = int.from_saturating(if up then float.ceil(n) else float.floor(n))
+    ok(int.clamp(if i < 0 then i + size else i, 0, size))
+  },
+  _ => err(Raised(JStr("Start and end indices of an array slice must be numbers"))),
+}
+
+fn slice(v: J, from: J, to: J) -> J!Stop = match v {
+  JNull => ok(JNull),
+  JArr(xs) => {
+    let n = list.len(xs)
+    ok(JArr(list.slice(xs, edge(from, n, 0, false)!, edge(to, n, n, true)!)))
+  },
+  JStr(s) => {
+    let n = string.len(s)
+    ok(JStr(string.slice(s, edge(from, n, 0, false)!, edge(to, n, n, true)!)))
+  },
+  _ => err(Raised(JStr("Cannot index ${data.kind(v)} with object"))),
+}
+
+fn calculate(op: Int, a: J, b: J) -> J!Stop = match op {
+  0 => ok(JBool(data.order(a, b) == 0)),
+  1 => ok(JBool(data.order(a, b) != 0)),
+  2 => ok(JBool(data.order(a, b) < 0)),
+  3 => ok(JBool(data.order(a, b) <= 0)),
+  4 => ok(JBool(data.order(a, b) > 0)),
+  5 => ok(JBool(data.order(a, b) >= 0)),
+  6 => plus(a, b),
+  7 => minus(a, b),
+  8 => times(a, b),
+  9 => over(a, b),
+  _ => remainder(a, b),
+}
+
+fn mismatch(a: J, b: J, what: String) -> J!Stop = err(Raised(JStr("${described(a)} and ${described(b)} cannot be ${what}")))
+
+fn plus(a: J, b: J) -> J!Stop = match (a, b) {
+  (JNull, _) => ok(b),
+  (_, JNull) => ok(a),
+  (JNum(x), JNum(y)) => ok(JNum(x + y)),
+  (JStr(x), JStr(y)) => ok(JStr(x + y)),
+  (JArr(x), JArr(y)) => ok(JArr(x + y)),
+  (JObj(x), JObj(y)) => ok(JObj(map.merge(x, y))),
+  _ => mismatch(a, b, "added"),
+}
+
+fn minus(a: J, b: J) -> J!Stop = match (a, b) {
+  (JNum(x), JNum(y)) => ok(JNum(x - y)),
+  (JArr(x), JArr(y)) => ok(JArr(list.filter(x, (e) => not list.any(y, (d) => data.order(e, d) == 0)))),
+  _ => mismatch(a, b, "subtracted"),
+}
+
+fn deep_merge(a: Map[String, J], b: Map[String, J]) -> Map[String, J] = map.fold(b, a, (acc, (k, y)) => match (map.get(acc, k), y) {
+  (some(JObj(inner)), JObj(other)) => map.set(acc, k, JObj(deep_merge(inner, other))),
+  _ => map.set(acc, k, y),
+})
+
+fn times(a: J, b: J) -> J!Stop = match (a, b) {
+  (JNum(x), JNum(y)) => ok(JNum(x * y)),
+  (JStr(s), JNum(n)) => ok(repeated(s, n)),
+  (JNum(n), JStr(s)) => ok(repeated(s, n)),
+  (JObj(x), JObj(y)) => ok(JObj(deep_merge(x, y))),
+  _ => mismatch(a, b, "multiplied"),
+}
+
+fn repeated(s: String, n: Float) -> J =
+  if n < 0.0 or float.is_nan(n) then JNull else JStr(string.repeat(s, int.from_saturating(if n < 1.0 and n > 0.0 then 1.0 else n)))
+
+fn over(a: J, b: J) -> J!Stop = match (a, b) {
+  (JNum(x), JNum(y)) => if y == 0.0 then mismatch(a, b, "divided because the divisor is zero") else ok(JNum(x / y)),
+  (JStr(x), JStr(y)) => ok(split(x, y)),
+  _ => mismatch(a, b, "divided"),
+}
+
+fn split(s: String, sep: String) -> J = if s == "" then JArr([]) else JArr(list.map(if sep == "" then string.to_list(s) else string.split(s, sep), (x) => JStr(x)))
+
+fn remainder(a: J, b: J) -> J!Stop = match (a, b) {
+  (JNum(x), JNum(y)) => {
+    let d = int.from_saturating(float.trunc(y))
+    if d == 0 then mismatch(a, b, "divided because the divisor is zero")
+    else ok(JNum(float.from(int.from_saturating(float.trunc(x)) % int.abs(d))))
+  },
+  _ => mismatch(a, b, "divided"),
+}
+
+fn has(v: J, key: J) -> J!Stop = match (v, key) {
+  (JObj(m), JStr(k)) => ok(JBool(map.contains(m, k))),
+  (JArr(xs), JNum(n)) => ok(JBool(n >= 0.0 and n < float.from(list.len(xs)))),
+  _ => err(Raised(JStr("Cannot check whether ${data.kind(v)} has a ${data.kind(key)} key"))),
+}
+
+fn items(v: J) -> List[J]!Stop = match v {
+  JArr(xs) => ok(xs),
+  _ => err(Raised(JStr("${described(v)} is not an array"))),
+}
+
+fn join(v: J, sep: J) -> J!Stop = {
+  let xs = items(v)!
+  ok(JStr(list.map(xs, (x) => if x == JNull then "" else as_text(x)) |> list.join(as_text(sep))))
+}
+
+// `sort_by(f)` hands over the outputs of f for each item, as a list. When each
+// has exactly one, those are the keys.
+fn sort_keys(keys: J) -> List[J]!Stop = {
+  let ks = items(keys)!
+  let single = list.filter_map(ks, (k) => match k {
+    JArr([one]) => some(one),
+    _ => none,
+  })
+  ok(if list.len(single) == list.len(ks) then single else ks)
+}
+
+fn sorted_by(v: J, keys: J) -> J!Stop = {
+  let xs = items(v)!
+  ok(JArr(list.map(data.sorted_positions(sort_keys(keys)!), (i) => xs[i])))
+}
+
+fn grouped_by(v: J, keys: J) -> J!Stop = {
+  let xs = items(v)!
+  let ks = sort_keys(keys)!
+  var out: List[J] = []
+  var group: List[J] = []
+  var last = -1
+  for i in data.sorted_positions(ks) {
+    if last >= 0 and data.order(ks[i], ks[last]) != 0 then {
+      list.push(out, JArr(group))
+      group = []
+    }
+    list.push(group, xs[i])
+    last = i
+  }
+  if last >= 0 then list.push(out, JArr(group))
+  ok(JArr(out))
+}
+
+fn negated(v: J) -> J!Stop = match v {
+  JNum(n) => ok(JNum(-n)),
+  _ => raise("${described(v)} cannot be negated"),
+}
+
+fn length(v: J) -> J!Stop = match v {
+  JNull => ok(JNum(0.0)),
+  JNum(n) => ok(JNum(float.abs(n))),
+  JStr(s) => ok(JNum(float.from(string.len(s)))),
+  JArr(xs) => ok(JNum(float.from(list.len(xs)))),
+  JObj(m) => ok(JNum(float.from(map.len(m)))),
+  JBool(_) => raise("${described(v)} has no length"),
+}
+
+fn keys(v: J) -> J!Stop = match v {
+  JObj(m) => ok(JArr(list.map(list.sort(map.keys(m)), (k) => JStr(k)))),
+  JArr(xs) => ok(JArr(list.map(list.range(0, list.len(xs)), (i) => JNum(float.from(i))))),
+  _ => raise("${described(v)} has no keys"),
+}
+
+fn children(v: J) -> List[J]!Stop = match v {
+  JArr(xs) => ok(xs),
+  JObj(m) => ok(map.values(m)),
+  JNull => err(Raised(JStr("Cannot iterate over null"))),
+  _ => err(Raised(JStr("Cannot iterate over ${described(v)}"))),
+}
+
+fn total(v: J) -> J!Stop = {
+  let xs = children(v)!
+  match data.strings(xs) {
+    some(ss) => ok(if list.is_empty(ss) then JNull else JStr(list.join(ss, ""))),
+    none => match list.first(xs) {
+      some(JObj(m)) => merged(xs, m),
+      some(JArr(_)) => chained(xs),
+      _ => folded(xs),
+    },
+  }
+}
+
+fn folded(xs: List[J]) -> J!Stop = {
+  var sum = JNull
+  for x in xs {
+    sum = plus(sum, x)!
+  }
+  ok(sum)
+}
+
+fn merged(xs: List[J], first: Map[String, J]) -> J!Stop = {
+  var out = first
+  for x in list.drop(xs, 1) {
+    match x {
+      JObj(m) => {
+        for (k, y) in m {
+          out[k] = y
+        }
+      },
+      JNull => (),
+      other => {
+        let _ = mismatch(JObj(out), other, "added")!
+      },
+    }
+  }
+  ok(JObj(out))
+}
+
+fn chained(xs: List[J]) -> J!Stop = {
+  var out: List[J] = []
+  for x in xs {
+    match x {
+      JArr(ys) => {
+        for y in ys {
+          list.push(out, y)
+        }
+      },
+      JNull => (),
+      other => {
+        let _ = mismatch(JArr(out), other, "added")!
+      },
+    }
+  }
+  ok(JArr(out))
+}
+
+fn number_of(v: J) -> J!Stop = match v {
+  JNum(_) => ok(v),
+  JStr(s) => match float.parse(s) {
+    ok(x) => ok(JNum(x)),
+    err(_) => raise("${described(v)} cannot be parsed as a number"),
+  },
+  _ => raise("${described(v)} cannot be parsed as a number"),
+}
+
+let PLAIN = ["length", "not", "type", "keys", "add", "sort", "reverse", "tostring", "tojson", "tonumber", "floor", "sqrt", "fromjson"]
+
+fn plain(name: String, v: J) -> J!Stop = match name {
+  "length" => length(v),
+  "not" => ok(JBool(not data.truthy(v))),
+  "type" => ok(JStr(data.kind(v))),
+  "keys" => keys(v),
+  "add" => total(v),
+  "sort" => {
+    let xs = items(v)!
+    ok(JArr(list.map(data.sorted_positions(xs), (i) => xs[i])))
+  },
+  "reverse" => match v {
+    JStr(s) => ok(JStr(string.reverse(s))),
+    JNull => ok(JArr([])),
+    _ => ok(JArr(list.reverse(items(v)!))),
+  },
+  "tostring" => ok(JStr(as_text(v))),
+  "tojson" => ok(JStr(data.compact(v))),
+  "tonumber" => number_of(v),
+  "fromjson" => match v {
+    JStr(s) => {
+      var p = 0
+      match data.read_value(bytes.from_string(s), p, 0) {
+        ok(x) => ok(x),
+        err(e) => raise("${e} (while parsing '${s}')"),
+      }
+    },
+    _ => raise("${described(v)} cannot be parsed as JSON"),
+  },
+  _ => match v {
+    JNum(n) => ok(JNum(if name == "floor" then float.floor(n) else math.sqrt(n))),
+    _ => raise("${described(v)} number required"),
+  },
+}
+
+let WITH_ONE = ["has", "split", "join", "_sort_by", "_group_by"]
+
+fn with_one(name: String, v: J, a: J) -> J!Stop = match name {
+  "has" => has(v, a),
+  "split" => match (v, a) {
+    (JStr(s), JStr(p)) => ok(split(s, p)),
+    _ => raise("split input and separator must be strings"),
+  },
+  "join" => join(v, a),
+  "_sort_by" => sorted_by(v, a),
+  _ => grouped_by(v, a),
+}
+
+fn assembled(slots: List[J], first: Int, n: Int) -> J!Stop = {
+  var out: Map[String, J] = [:]
+  for i in 0..<n {
+    match slots[first + 2 * i] {
+      JStr(k) => {
+        out[k] = slots[first + 2 * i + 1]
+      },
+      _ => bad_key()!,
+    }
+  }
+  ok(JObj(out))
+}
+
+fn bad_key() -> Unit!Stop = err(Raised(JStr("Object keys must be strings")))

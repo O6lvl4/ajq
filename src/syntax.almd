@@ -1,0 +1,567 @@
+// The jq language: tokens, the syntax tree and the parser.
+import self.data.{J, JNull, JBool, JNum, JStr, JArr}
+import self.data
+
+type Tok =
+  | TName(String)
+  | TField(String)
+  | TVar(String)
+  | TNum(Float)
+  | TText(List[Part])
+  | TFormat(String)
+  | TOp(String)
+  | TEnd
+
+type Part = | Plain(String) | Code(List[Tok])
+
+type Q =
+  | Here
+  | Everything
+  | Lit(J)
+  | Text(List[Q])
+  | Var(String)
+  | Index(Q, Q)
+  | Slice(Q, Q?, Q?)
+  | Each(Q)
+  | Collect(Q?)
+  | Build(List[(Q, Q)])
+  | Neg(Q)
+  | Pipe(Q, Q)
+  | Comma(Q, Q)
+  | Both(Q, Q)
+  | Either(Q, Q)
+  | Default(Q, Q)
+  | Math(String, Q, Q)
+  | If(Q, Q, Q)
+  | Try(Q, Q?)
+  | Reduce(Q, String, Q, Q)
+  | Foreach(Q, String, Q, Q, Q?)
+  | Let(Q, String, Q)
+  | Def(String, List[String], Q, Q)
+  | Call(String, List[Q])
+
+let EMPTY_LIST = JArr([])
+
+fn is_name_start(c: Int) -> Bool = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+
+fn is_digit(c: Int) -> Bool = c >= 48 and c <= 57
+
+fn read_name(b: Bytes, mut p: Int) -> String = {
+  let start = p
+  let n = bytes.len(b)
+  var going = true
+  while going and p < n {
+    let c = b[p]
+    if is_name_start(c) or is_digit(c) then p = p + 1
+    else if c == 58 and p + 2 < n and b[p + 1] == 58 and is_name_start(b[p + 2]) then p = p + 2
+    else going = false
+  }
+  bytes.to_string_lossy(bytes.slice(b, start, p))
+}
+
+fn read_number(b: Bytes, mut p: Int) -> Tok! = {
+  let start = p
+  let n = bytes.len(b)
+  while p < n and (is_digit(b[p]) or b[p] == 46) {
+    p = p + 1
+  }
+  if p < n and (b[p] == 101 or b[p] == 69) then {
+    p = p + 1
+    if p < n and (b[p] == 43 or b[p] == 45) then p = p + 1
+    while p < n and is_digit(b[p]) {
+      p = p + 1
+    }
+  }
+  let text = bytes.to_string_lossy(bytes.slice(b, start, p))
+  let full = if string.starts_with(text, ".") then "0" + text else text
+  match float.parse(if string.ends_with(full, ".") then full + "0" else full) {
+    ok(x) => ok(TNum(x)),
+    err(_) => err("syntax error: bad number ${text}"),
+  }
+}
+
+fn read_text(b: Bytes, mut p: Int) -> Tok! = {
+  let n = bytes.len(b)
+  var parts: List[Part] = []
+  var out = ""
+  p = p + 1
+  while p < n and b[p] != 34 {
+    if b[p] == 92 and p + 1 < n and b[p + 1] == 40 then {
+      p = p + 2
+      list.push(parts, Plain(out))
+      out = ""
+      list.push(parts, Code(tokens(b, p, true)!))
+    } else if b[p] == 92 and p + 1 < n and b[p + 1] == 117 then {
+      p = p + 2
+      string.push(out, data.read_unicode(b, p)!)
+    } else if b[p] == 92 and p + 1 < n then {
+      match data.escape_text(b[p + 1]) {
+        some(t) => string.push(out, t),
+        none => fail("syntax error: invalid escape in a string")!,
+      }
+      p = p + 2
+    } else {
+      let start = p
+      while p < n and b[p] != 34 and b[p] != 92 {
+        p = p + 1
+      }
+      string.push(out, bytes.to_string_lossy(bytes.slice(b, start, p)))
+    }
+  }
+  if p >= n then fail("syntax error: unterminated string")!
+  p = p + 1
+  list.push(parts, Plain(out))
+  ok(TText(parts))
+}
+
+fn fail(message: String) -> Unit! = err(message)
+
+fn read_op(b: Bytes, mut p: Int) -> Tok! = {
+  let rest = bytes.to_string_lossy(bytes.slice(b, p, int.min(p + 3, bytes.len(b))))
+  let found = ["?//", "//=", "|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", "..", "|", ",", ".", "[", "]", "(", ")", "{", "}", ":", ";", "=", "<", ">", "+", "-", "*", "/", "%", "?", "$"]
+    |> list.find((op) => string.starts_with(rest, op))
+  match found {
+    some(op) => {
+      p = p + string.byte_len(op)
+      ok(TOp(op))
+    },
+    none => err("syntax error: unexpected character at offset ${p}"),
+  }
+}
+
+// Inside a string's \( ... ), reads up to the matching parenthesis.
+fn tokens(b: Bytes, mut p: Int, nested: Bool) -> List[Tok]! = {
+  let n = bytes.len(b)
+  var out: List[Tok] = []
+  var depth = 0
+  var going = true
+  while going {
+    while p < n and (data.is_space(b[p]) or b[p] == 35) {
+      if b[p] == 35 then {
+        while p < n and b[p] != 10 {
+          p = p + 1
+        }
+      } else p = p + 1
+    }
+    if p >= n then {
+      if nested then fail("syntax error: unterminated string")!
+      going = false
+    } else {
+      let c = b[p]
+      if is_name_start(c) then list.push(out, TName(read_name(b, p)))
+      else if is_digit(c) or (c == 46 and p + 1 < n and is_digit(b[p + 1])) then list.push(out, read_number(b, p)!)
+      else if c == 34 then list.push(out, read_text(b, p)!)
+      else if c == 46 and p + 1 < n and is_name_start(b[p + 1]) then {
+        p = p + 1
+        list.push(out, TField(read_name(b, p)))
+      } else if c == 36 and p + 1 < n and is_name_start(b[p + 1]) then {
+        p = p + 1
+        list.push(out, TVar(read_name(b, p)))
+      } else if c == 64 then {
+        p = p + 1
+        list.push(out, TFormat(read_name(b, p)))
+      } else if nested and c == 41 and depth == 0 then {
+        p = p + 1
+        going = false
+      } else {
+        if c == 40 then depth = depth + 1
+        if c == 41 then depth = depth - 1
+        list.push(out, read_op(b, p)!)
+      }
+    }
+  }
+  list.push(out, TEnd)
+  ok(out)
+}
+
+fn parse(text: String) -> Q! = {
+  var p = 0
+  let ts = tokens(bytes.from_string(text), p, false)!
+  whole(ts)
+}
+
+fn whole(ts: List[Tok]) -> Q! = {
+  var at = 0
+  if ts[0] == TEnd then ok(Here)
+  else {
+    let q = pipe(ts, at)!
+    if ts[at] != TEnd then err("syntax error: unexpected ${show(ts[at])}")
+    else ok(q)
+  }
+}
+
+fn show(t: Tok) -> String = match t {
+  TName(s) => s,
+  TField(s) => "." + s,
+  TVar(s) => "$" + s,
+  TNum(x) => data.number_text(x),
+  TText(_) => "string",
+  TFormat(s) => "@" + s,
+  TOp(s) => s,
+  TEnd => "end of filter",
+}
+
+fn is_op(t: Tok, op: String) -> Bool = match t {
+  TOp(s) => s == op,
+  _ => false,
+}
+
+fn is_name(t: Tok, name: String) -> Bool = match t {
+  TName(s) => s == name,
+  _ => false,
+}
+
+fn expect(ts: List[Tok], mut at: Int, op: String) -> Unit! = {
+  if is_op(ts[at], op) or is_name(ts[at], op) then {
+    at = at + 1
+    ok(())
+  } else err("syntax error: expected ${op}, found ${show(ts[at])}")
+}
+
+fn take_op(ts: List[Tok], mut at: Int, op: String) -> Bool = {
+  let hit = is_op(ts[at], op)
+  if hit then at = at + 1
+  hit
+}
+
+fn definition(ts: List[Tok], mut at: Int) -> (String, List[String], Q)! = {
+  at = at + 1
+  let name = match ts[at] {
+    TName(s) => s,
+    other => fail_name(other)!,
+  }
+  at = at + 1
+  var params: List[String] = []
+  if take_op(ts, at, "(") then {
+    var open = true
+    while open {
+      match ts[at] {
+        TName(s) => list.push(params, s),
+        TVar(s) => list.push(params, "$" + s),
+        other => fail("syntax error: bad parameter ${show(other)}")!,
+      }
+      at = at + 1
+      open = take_op(ts, at, ";")
+    }
+    expect(ts, at, ")")!
+  }
+  expect(ts, at, ":")!
+  let body = pipe(ts, at)!
+  expect(ts, at, ";")!
+  ok((name, params, body))
+}
+
+fn fail_name(t: Tok) -> String! = err("syntax error: expected a name, found ${show(t)}")
+
+fn pipe(ts: List[Tok], mut at: Int) -> Q! = {
+  if is_name(ts[at], "def") then {
+    let (name, params, body) = definition(ts, at)!
+    let rest = if ts[at] == TEnd then Here else pipe(ts, at)!
+    ok(Def(name, params, body, rest))
+  } else {
+    let left = comma(ts, at)!
+    if is_name(ts[at], "as") then {
+      at = at + 1
+      let name = variable(ts, at)!
+      expect(ts, at, "|")!
+      ok(Let(left, name, pipe(ts, at)!))
+    } else if take_op(ts, at, "|") then ok(Pipe(left, pipe(ts, at)!))
+    else ok(left)
+  }
+}
+
+fn variable(ts: List[Tok], mut at: Int) -> String! = match ts[at] {
+  TVar(s) => {
+    at = at + 1
+    ok(s)
+  },
+  other => err("syntax error: expected a variable, found ${show(other)}"),
+}
+
+fn comma(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = default_of(ts, at)!
+  while take_op(ts, at, ",") {
+    left = Comma(left, default_of(ts, at)!)
+  }
+  ok(left)
+}
+
+fn default_of(ts: List[Tok], mut at: Int) -> Q! = {
+  let left = either(ts, at)!
+  if take_op(ts, at, "//") then ok(Default(left, default_of(ts, at)!)) else ok(left)
+}
+
+fn either(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = both(ts, at)!
+  while is_name(ts[at], "or") {
+    at = at + 1
+    left = Either(left, both(ts, at)!)
+  }
+  ok(left)
+}
+
+fn both(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = compared(ts, at)!
+  while is_name(ts[at], "and") {
+    at = at + 1
+    left = Both(left, compared(ts, at)!)
+  }
+  ok(left)
+}
+
+fn op_in(t: Tok, ops: List[String]) -> String? = match t {
+  TOp(s) => if list.contains(ops, s) then some(s) else none,
+  _ => none,
+}
+
+fn compared(ts: List[Tok], mut at: Int) -> Q! = {
+  let left = sum(ts, at)!
+  match op_in(ts[at], ["==", "!=", "<", "<=", ">", ">="]) {
+    some(op) => {
+      at = at + 1
+      ok(Math(op, left, sum(ts, at)!))
+    },
+    none => ok(left),
+  }
+}
+
+fn sum(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = product(ts, at)!
+  var op = op_in(ts[at], ["+", "-"])
+  while option.is_some(op) {
+    at = at + 1
+    left = Math(op ?? "+", left, product(ts, at)!)
+    op = op_in(ts[at], ["+", "-"])
+  }
+  ok(left)
+}
+
+fn product(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = postfix(ts, at)!
+  var op = op_in(ts[at], ["*", "/", "%"])
+  while option.is_some(op) {
+    at = at + 1
+    left = Math(op ?? "*", left, postfix(ts, at)!)
+    op = op_in(ts[at], ["*", "/", "%"])
+  }
+  ok(left)
+}
+
+fn postfix(ts: List[Tok], mut at: Int) -> Q! = {
+  var t = primary(ts, at)!
+  var going = true
+  while going {
+    match ts[at] {
+      TField(name) => {
+        at = at + 1
+        t = Index(t, Lit(JStr(name)))
+      },
+      TOp("[") => {
+        at = at + 1
+        t = bracket(ts, at, t)!
+      },
+      TOp("?") => {
+        at = at + 1
+        t = Try(t, none)
+      },
+      TOp(".") => {
+        at = at + 1
+        t = after_dot(ts, at, t)!
+      },
+      _ => {
+        going = false
+      },
+    }
+  }
+  ok(t)
+}
+
+fn after_dot(ts: List[Tok], mut at: Int, base: Q) -> Q! = match ts[at] {
+  TText(parts) => {
+    at = at + 1
+    ok(Index(base, text_of(parts)!))
+  },
+  TOp("[") => {
+    at = at + 1
+    bracket(ts, at, base)
+  },
+  other => err("syntax error: unexpected ${show(other)} after ."),
+}
+
+fn bracket(ts: List[Tok], mut at: Int, base: Q) -> Q! = {
+  if take_op(ts, at, "]") then ok(Each(base))
+  else if take_op(ts, at, ":") then {
+    let to = pipe(ts, at)!
+    expect(ts, at, "]")!
+    ok(Slice(base, none, some(to)))
+  } else {
+    let from = pipe(ts, at)!
+    if take_op(ts, at, ":") then {
+      if take_op(ts, at, "]") then ok(Slice(base, some(from), none))
+      else {
+        let to = pipe(ts, at)!
+        expect(ts, at, "]")!
+        ok(Slice(base, some(from), some(to)))
+      }
+    } else {
+      expect(ts, at, "]")!
+      ok(Index(base, from))
+    }
+  }
+}
+
+fn text_of(parts: List[Part]) -> Q! = match parts {
+  [Plain(s)] => ok(Lit(JStr(s))),
+  _ => ok(Text(list.map(parts, (part) => match part {
+    Plain(s) => Lit(JStr(s)),
+    Code(ts) => whole(ts)!,
+  })!)),
+}
+
+fn primary(ts: List[Tok], mut at: Int) -> Q! = {
+  let t = ts[at]
+  at = at + 1
+  match t {
+    TNum(x) => ok(Lit(JNum(x))),
+    TText(parts) => text_of(parts),
+    TField(name) => ok(Index(Here, Lit(JStr(name)))),
+    TVar(name) => ok(Var(name)),
+    TOp(".") => match ts[at] {
+      TText(parts) => {
+        at = at + 1
+        ok(Index(Here, text_of(parts)!))
+      },
+      _ => ok(Here),
+    },
+    TOp("..") => ok(Everything),
+    TOp("-") => ok(Neg(postfix(ts, at)!)),
+    TOp("(") => {
+      let q = pipe(ts, at)!
+      expect(ts, at, ")")!
+      ok(q)
+    },
+    TOp("[") => {
+      if take_op(ts, at, "]") then ok(Collect(none))
+      else {
+        let q = pipe(ts, at)!
+        expect(ts, at, "]")!
+        ok(Collect(some(q)))
+      }
+    },
+    TOp("{") => object(ts, at),
+    TName(name) => named(ts, at, name),
+    other => err("syntax error: unexpected ${show(other)}"),
+  }
+}
+
+fn object(ts: List[Tok], mut at: Int) -> Q! = {
+  var entries: List[(Q, Q)] = []
+  if take_op(ts, at, "}") then ok(Build(entries))
+  else {
+    var open = true
+    while open {
+      list.push(entries, entry(ts, at)!)
+      open = take_op(ts, at, ",")
+    }
+    expect(ts, at, "}")!
+    ok(Build(entries))
+  }
+}
+
+fn entry(ts: List[Tok], mut at: Int) -> (Q, Q)! = {
+  let t = ts[at]
+  at = at + 1
+  match t {
+    TVar(name) => ok((Lit(JStr(name)), Var(name))),
+    TOp("(") => {
+      let key = pipe(ts, at)!
+      expect(ts, at, ")")!
+      expect(ts, at, ":")!
+      ok((key, entry_value(ts, at)!))
+    },
+    TName(name) => named_entry(ts, at, Lit(JStr(name))),
+    TText(parts) => named_entry(ts, at, text_of(parts)!),
+    other => err("syntax error: unexpected ${show(other)} in an object"),
+  }
+}
+
+fn named_entry(ts: List[Tok], mut at: Int, key: Q) -> (Q, Q)! =
+  if take_op(ts, at, ":") then ok((key, entry_value(ts, at)!))
+  else ok((key, Index(Here, key)))
+
+fn entry_value(ts: List[Tok], mut at: Int) -> Q! = {
+  var left = default_of(ts, at)!
+  while take_op(ts, at, "|") {
+    left = Pipe(left, default_of(ts, at)!)
+  }
+  ok(left)
+}
+
+fn named(ts: List[Tok], mut at: Int, name: String) -> Q! = match name {
+  "null" => ok(Lit(JNull)),
+  "true" => ok(Lit(JBool(true))),
+  "false" => ok(Lit(JBool(false))),
+  "if" => condition(ts, at),
+  "try" => {
+    let body = postfix(ts, at)!
+    if is_name(ts[at], "catch") then {
+      at = at + 1
+      ok(Try(body, some(postfix(ts, at)!)))
+    } else ok(Try(body, none))
+  },
+  "reduce" => {
+    let (source, item) = loop_head(ts, at)!
+    let init = pipe(ts, at)!
+    expect(ts, at, ";")!
+    let update = pipe(ts, at)!
+    expect(ts, at, ")")!
+    ok(Reduce(source, item, init, update))
+  },
+  "foreach" => {
+    let (source, item) = loop_head(ts, at)!
+    let init = pipe(ts, at)!
+    expect(ts, at, ";")!
+    let update = pipe(ts, at)!
+    let extract = if take_op(ts, at, ";") then some(pipe(ts, at)!) else none
+    expect(ts, at, ")")!
+    ok(Foreach(source, item, init, update, extract))
+  },
+  _ => {
+    var args: List[Q] = []
+    if take_op(ts, at, "(") then {
+      var open = true
+      while open {
+        list.push(args, pipe(ts, at)!)
+        open = take_op(ts, at, ";")
+      }
+      expect(ts, at, ")")!
+    }
+    ok(Call(name, args))
+  },
+}
+
+fn loop_head(ts: List[Tok], mut at: Int) -> (Q, String)! = {
+  let source = postfix(ts, at)!
+  expect(ts, at, "as")!
+  let item = variable(ts, at)!
+  expect(ts, at, "(")!
+  ok((source, item))
+}
+
+fn condition(ts: List[Tok], mut at: Int) -> Q! = {
+  let asked = pipe(ts, at)!
+  expect(ts, at, "then")!
+  let yes = pipe(ts, at)!
+  if is_name(ts[at], "elif") then {
+    at = at + 1
+    ok(If(asked, yes, condition(ts, at)!))
+  } else if is_name(ts[at], "else") then {
+    at = at + 1
+    let no = pipe(ts, at)!
+    expect(ts, at, "end")!
+    ok(If(asked, yes, no))
+  } else {
+    expect(ts, at, "end")!
+    ok(If(asked, yes, Here))
+  }
+}
