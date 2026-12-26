@@ -71,12 +71,13 @@ fn protected(forks: List[Int]) -> Int = {
   if n == 0 then 0 else forks[n - 2]
 }
 
-// The first error nothing caught, if any.
-effect fn run(p: Plan, input: J, style: Style, mut out: Output) -> J? = {
-  var slots: List[J] = []
-  var marks: List[Int] = []
-  var forks: List[Int] = []
-  var lists: List[List[J]] = []
+// The first error nothing caught, if any. The four lists are the memory of the
+// run: they are emptied here, and handed in so that the next run has their room.
+effect fn run(p: Plan, input: J, style: Style, mut out: Output, mut slots: List[J], mut marks: List[Int], mut forks: List[Int], mut lists: List[List[J]]) -> J? = {
+  list.clear(slots)
+  list.clear(marks)
+  list.clear(forks)
+  list.clear(lists)
   var frame = 0
   var top = p.size[0]
   grow(slots, marks, top)

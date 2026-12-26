@@ -2,11 +2,16 @@ import env
 import fs
 import io
 import process
-import self.data.{J, JNull, JStr, JArr}
+import self.data.{J, JNull, JBool, JStr, JArr}
 import self.data
 import self.syntax
 import self.plan
 import self.machine
+import self.need
+import self.syntax.{Q, Here, Pipe, If, Lit, Call}
+
+// What the loop over the input stops at; jq leaves with 5 for it.
+let BAD_INPUT = 2
 
 type Options = { indent: Int, raw: Bool, null_input: Bool, slurp: Bool, raw_input: Bool, from_file: Bool, filter: String?, files: List[String] }
 
@@ -45,42 +50,89 @@ effect fn quit(code: Int, message: String) -> Unit = {
 
 effect fn main() -> Unit = {
   match read_options(env.args()) {
-    err(e) => quit(2, "ajq: error: ${e}")!,
+    err(e) => quit(2, "aljq: error: ${e}")!,
     ok(o) => match o.filter {
-      none => quit(2, "Usage: ajq [-c] [-r] [-n] FILTER [FILE...]")!,
+      none => quit(2, "Usage: aljq [-c] [-r] [-n] FILTER [FILE...]")!,
       some(given) => match syntax.parse(if o.from_file then fs.read_text(given)! else given) {
-        err(e) => quit(3, "ajq: error: ${e}")!,
+        err(e) => quit(3, "aljq: error: ${e}")!,
         ok(q) => match plan.compile(q) {
-          err(e) => quit(3, "ajq: error: ${e}")!,
-          ok(p) => feed(o, p)!,
+          err(e) => quit(3, "aljq: error: ${e}")!,
+          ok(p) => feed(o, p, need.of(q, need.Whole), guard_of(q))!,
         },
       },
     },
   }
 }
 
-effect fn feed(o: Options, p: plan.Plan) -> Unit = {
+type Guard = { plan: plan.Plan, need: need.Need }
+
+// `select(f)` in front of a filter that needs the whole input: f is asked first,
+// of the little it needs, and only what passes is read in full.
+fn guard_of(q: Q) -> Guard? = match first_step(q) {
+  Call("select", [asked]) => {
+    let n = need.of(asked, need.Kind)
+    if need.is_whole(n) or not need.is_whole(need.of(q, need.Whole)) then none
+    else match plan.compile(If(asked, Lit(JBool(true)), Call("empty", []))) {
+      ok(p) => some(Guard { plan: p, need: n }),
+      err(_) => none,
+    }
+  },
+  _ => none,
+}
+
+fn first_step(q: Q) -> Q = match q {
+  Pipe(a, _) => first_step(a),
+  _ => q,
+}
+
+// Where the next value starts if the guard lets nothing of this one through,
+// else -1; an error is left to the full run.
+effect fn dropped(g: Guard, b: Bytes, at: Int, style: machine.Style, mut seen: machine.Output, mut slots: List[J], mut marks: List[Int], mut forks: List[Int], mut lists: List[List[J]]) -> Int = {
+  var after = at
+  match need.read(b, after, 0, g.need) {
+    err(_) => -1,
+    ok(v) => {
+      string.clear(seen.text)
+      seen.count = 0
+      let failed = machine.run(g.plan, v, style, seen, slots, marks, forks, lists)!
+      if option.is_none(failed) and seen.count == 0 then after else -1
+    },
+  }
+}
+
+effect fn feed(o: Options, p: plan.Plan, n: need.Need, door: Guard?) -> Unit = {
   var out = machine.no_output()
+  var slots: List[J] = []
+  var marks: List[Int] = []
+  var forks: List[Int] = []
+  var lists: List[List[J]] = []
   var code = 0
   let alone = o.null_input
   let whole = o.raw_input or o.slurp
-  if alone then code = one(o, p, JNull, out)!
-  else if whole then code = whole_input(o, p, out)!
+  if alone then code = one(o, p, JNull, out, slots, marks, forks, lists)!
+  else if whole then code = whole_input(o, p, out, slots, marks, forks, lists)!
   else {
     let sources = if list.is_empty(o.files) then [io.read_to_end(io.stdin()!)!] else list.map(o.files, (f) => fs.read_bytes(f)!)!
+    let style = machine.Style { indent: o.indent, raw: o.raw }
+    var seen = machine.no_output()
     for b in sources {
       var at = 0
       data.skip_space(b, at)
-      while at < bytes.len(b) and code != 2 {
-        match data.read_value(b, at, 0) {
+      while at < bytes.len(b) and code != BAD_INPUT {
+        let past = match door {
+          some(g) => dropped(g, b, at, style, seen, slots, marks, forks, lists)!,
+          none => -1,
+        }
+        if past >= 0 then at = past
+        else match need.read(b, at, 0, n) {
           ok(v) => {
-            let c = one(o, p, v, out)!
+            let c = one(o, p, v, out, slots, marks, forks, lists)!
             if c != 0 then code = c
           },
           err(e) => {
             machine.flush(out)!
-            eprintln("ajq: error: ${e}")
-            code = 2
+            eprintln("aljq: error: ${e}")
+            code = BAD_INPUT
           },
         }
         data.skip_space(b, at)
@@ -88,21 +140,21 @@ effect fn feed(o: Options, p: plan.Plan) -> Unit = {
     }
   }
   machine.flush(out)!
-  if code != 0 then process.exit(code)
+  if code != 0 then process.exit(5)
 }
 
 // -s runs the filter once on all the input, -R takes the input as text.
-effect fn whole_input(o: Options, p: plan.Plan, mut out: machine.Output) -> Int = {
+effect fn whole_input(o: Options, p: plan.Plan, mut out: machine.Output, mut slots: List[J], mut marks: List[Int], mut forks: List[Int], mut lists: List[List[J]]) -> Int = {
   let sources = if list.is_empty(o.files) then [io.read_to_end(io.stdin()!)!] else list.map(o.files, (f) => fs.read_bytes(f)!)!
   let lines = o.raw_input
   let one_text = lines and o.slurp
-  if one_text then one(o, p, JStr(list.join(list.map(sources, (b) => bytes.to_string_lossy(b)), "")), out)!
+  if one_text then one(o, p, JStr(list.join(list.map(sources, (b) => bytes.to_string_lossy(b)), "")), out, slots, marks, forks, lists)!
   else if lines then {
     var code = 0
     for b in sources {
       let text = bytes.to_string_lossy(b)
       for line in string.lines(text) {
-        let c = one(o, p, JStr(line), out)!
+        let c = one(o, p, JStr(line), out, slots, marks, forks, lists)!
         if c != 0 then code = c
       }
     }
@@ -123,19 +175,19 @@ effect fn whole_input(o: Options, p: plan.Plan, mut out: machine.Output) -> Int 
         data.skip_space(b, at)
       }
     }
-    if bad == "" then one(o, p, JArr(all), out)!
+    if bad == "" then one(o, p, JArr(all), out, slots, marks, forks, lists)!
     else {
-      eprintln("ajq: error: ${bad}")
-      2
+      eprintln("aljq: error: ${bad}")
+      BAD_INPUT
     }
   }
 }
 
-effect fn one(o: Options, p: plan.Plan, v: J, mut out: machine.Output) -> Int = match machine.run(p, v, machine.Style { indent: o.indent, raw: o.raw }, out)! {
+effect fn one(o: Options, p: plan.Plan, v: J, mut out: machine.Output, mut slots: List[J], mut marks: List[Int], mut forks: List[Int], mut lists: List[List[J]]) -> Int = match machine.run(p, v, machine.Style { indent: o.indent, raw: o.raw }, out, slots, marks, forks, lists)! {
   none => 0,
   some(e) => {
     machine.flush(out)!
-    eprintln("ajq: error: ${message_of(e)}")
+    eprintln("aljq: error: ${message_of(e)}")
     5
   },
 }
