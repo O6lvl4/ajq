@@ -2,16 +2,16 @@ import env
 import fs
 import io
 import process
-import self.data.{J, JNull, JStr}
+import self.data.{J, JNull, JStr, JArr}
 import self.data
 import self.syntax
 import self.plan
 import self.machine
 
-type Options = { indent: Int, raw: Bool, null_input: Bool, filter: String?, files: List[String] }
+type Options = { indent: Int, raw: Bool, null_input: Bool, slurp: Bool, raw_input: Bool, from_file: Bool, filter: String?, files: List[String] }
 
 fn read_options(args: List[String]) -> Options! = {
-  var o = Options { indent: 2, raw: false, null_input: false, filter: none, files: [] }
+  var o = Options { indent: 2, raw: false, null_input: false, slurp: false, raw_input: false, from_file: false, filter: none, files: [] }
   for a in args {
     if string.starts_with(a, "-") and a != "-" then {
       for c in string.to_list(string.drop(a, 1)) {
@@ -19,6 +19,9 @@ fn read_options(args: List[String]) -> Options! = {
           "c" => { o.indent = 0 },
           "r" => { o.raw = true },
           "n" => { o.null_input = true },
+          "s" => { o.slurp = true },
+          "R" => { o.raw_input = true },
+          "f" => { o.from_file = true },
           _ => unknown(a)!,
         }
       }
@@ -45,7 +48,7 @@ effect fn main() -> Unit = {
     err(e) => quit(2, "ajq: error: ${e}")!,
     ok(o) => match o.filter {
       none => quit(2, "Usage: ajq [-c] [-r] [-n] FILTER [FILE...]")!,
-      some(text) => match syntax.parse(text) {
+      some(given) => match syntax.parse(if o.from_file then fs.read_text(given)! else given) {
         err(e) => quit(3, "ajq: error: ${e}")!,
         ok(q) => match plan.compile(q) {
           err(e) => quit(3, "ajq: error: ${e}")!,
@@ -59,7 +62,10 @@ effect fn main() -> Unit = {
 effect fn feed(o: Options, p: plan.Plan) -> Unit = {
   var out = machine.no_output()
   var code = 0
-  if o.null_input then code = one(o, p, JNull, out)!
+  let alone = o.null_input
+  let whole = o.raw_input or o.slurp
+  if alone then code = one(o, p, JNull, out)!
+  else if whole then code = whole_input(o, p, out)!
   else {
     let sources = if list.is_empty(o.files) then [io.read_to_end(io.stdin()!)!] else list.map(o.files, (f) => fs.read_bytes(f)!)!
     for b in sources {
@@ -83,6 +89,46 @@ effect fn feed(o: Options, p: plan.Plan) -> Unit = {
   }
   machine.flush(out)!
   if code != 0 then process.exit(code)
+}
+
+// -s runs the filter once on all the input, -R takes the input as text.
+effect fn whole_input(o: Options, p: plan.Plan, mut out: machine.Output) -> Int = {
+  let sources = if list.is_empty(o.files) then [io.read_to_end(io.stdin()!)!] else list.map(o.files, (f) => fs.read_bytes(f)!)!
+  let lines = o.raw_input
+  let one_text = lines and o.slurp
+  if one_text then one(o, p, JStr(list.join(list.map(sources, (b) => bytes.to_string_lossy(b)), "")), out)!
+  else if lines then {
+    var code = 0
+    for b in sources {
+      let text = bytes.to_string_lossy(b)
+      for line in string.lines(text) {
+        let c = one(o, p, JStr(line), out)!
+        if c != 0 then code = c
+      }
+    }
+    code
+  } else {
+    var all: List[J] = []
+    var bad = ""
+    for b in sources {
+      var at = 0
+      data.skip_space(b, at)
+      while bad == "" and at < bytes.len(b) {
+        match data.read_value(b, at, 0) {
+          ok(v) => list.push(all, v),
+          err(e) => {
+            bad = e
+          },
+        }
+        data.skip_space(b, at)
+      }
+    }
+    if bad == "" then one(o, p, JArr(all), out)!
+    else {
+      eprintln("ajq: error: ${bad}")
+      2
+    }
+  }
 }
 
 effect fn one(o: Options, p: plan.Plan, v: J, mut out: machine.Output) -> Int = match machine.run(p, v, machine.Style { indent: o.indent, raw: o.raw }, out)! {

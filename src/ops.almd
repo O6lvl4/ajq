@@ -259,7 +259,7 @@ fn number_of(v: J) -> J!Stop = match v {
   _ => raise("${described(v)} cannot be parsed as a number"),
 }
 
-let PLAIN = ["length", "not", "type", "keys", "add", "sort", "reverse", "tostring", "tojson", "tonumber", "floor", "sqrt", "fromjson"]
+let PLAIN = ["length", "not", "type", "keys", "add", "sort", "reverse", "tostring", "tojson", "tonumber", "floor", "sqrt", "fromjson", "min", "max", "ceil", "round", "trunc", "fabs", "abs", "flatten", "explode", "implode", "_paths", "keys_unsorted", "ascii_downcase", "ascii_upcase", "unique", "to_entries", "isnan", "utf8bytelength"]
 
 fn plain(name: String, v: J) -> J!Stop = match name {
   "length" => length(v),
@@ -289,13 +289,307 @@ fn plain(name: String, v: J) -> J!Stop = match name {
     },
     _ => raise("${described(v)} cannot be parsed as JSON"),
   },
+  "min" => extreme(v, v, -1),
+  "max" => extreme(v, v, 1),
+  "flatten" => flattened(v, 1.0e9),
+  "explode" => match v {
+    JStr(s) => ok(JArr(codepoints(s))),
+    _ => raise("${described(v)} cannot be exploded"),
+  },
+  "implode" => imploded(v),
+  "_paths" => {
+    var out: List[J] = []
+    var at: List[J] = []
+    all_paths(v, at, out)
+    ok(JArr(out))
+  },
+  "keys_unsorted" => match v {
+    JObj(m) => ok(JArr(list.map(map.keys(m), (k) => JStr(k)))),
+    _ => keys(v),
+  },
+  "ascii_downcase" => recased(v, 65, 32),
+  "ascii_upcase" => recased(v, 97, -32),
+  "unique" => {
+    let xs = items(v)!
+    var out: List[J] = []
+    for i in data.sorted_positions(xs) {
+      if list.is_empty(out) or data.order(out[list.len(out) - 1], xs[i]) != 0 then list.push(out, xs[i])
+    }
+    ok(JArr(out))
+  },
+  "to_entries" => match v {
+    JObj(m) => ok(JArr(list.map(map.to_list(m), (e) => JObj(["key": JStr(e.0), "value": e.1])))),
+    _ => raise("${described(v)} has no keys"),
+  },
+  "utf8bytelength" => match v {
+    JStr(s) => ok(JNum(float.from(string.byte_len(s)))),
+    _ => raise("${described(v)} only strings have UTF-8 byte length"),
+  },
   _ => match v {
-    JNum(n) => ok(JNum(if name == "floor" then float.floor(n) else math.sqrt(n))),
+    JNum(n) => ok(numeric(name, n)),
     _ => raise("${described(v)} number required"),
   },
 }
 
-let WITH_ONE = ["has", "split", "join", "_sort_by", "_group_by"]
+fn numeric(name: String, n: Float) -> J = match name {
+  "floor" => JNum(float.floor(n)),
+  "ceil" => JNum(float.ceil(n)),
+  "round" => JNum(float.round(n)),
+  "trunc" => JNum(float.trunc(n)),
+  "sqrt" => JNum(math.sqrt(n)),
+  "isnan" => JBool(float.is_nan(n)),
+  _ => JNum(float.abs(n)),
+}
+
+// The first smallest item, or the last largest, by the keys at the same places.
+fn extreme(v: J, keys: J, sign: Int) -> J!Stop = {
+  let xs = items(v)!
+  let ks = items(keys)!
+  if list.is_empty(xs) then ok(JNull)
+  else {
+    var at = 0
+    for i in 1..<list.len(xs) {
+      let c = data.order(ks[i], ks[at])
+      if (sign < 0 and c < 0) or (sign > 0 and c >= 0) then at = i
+    }
+    ok(xs[at])
+  }
+}
+
+fn flattened(v: J, depth: Float) -> J!Stop = match v {
+  JArr(_) => {
+    var out: List[J] = []
+    spill(v, depth, out)
+    ok(JArr(out))
+  },
+  JObj(m) => flattened(JArr(map.values(m)), depth),
+  _ => raise("Cannot iterate over ${described(v)}"),
+}
+
+fn spill(v: J, depth: Float, mut out: List[J]) -> Unit = match v {
+  JArr(xs) => {
+    for x in xs {
+      match x {
+        JArr(_) if depth > 0.0 => spill(x, depth - 1.0, out),
+        _ => list.push(out, x),
+      }
+    }
+  },
+  _ => (),
+}
+
+fn codepoints(s: String) -> List[J] = {
+  let b = bytes.from_string(s)
+  let n = bytes.len(b)
+  var out: List[J] = []
+  var p = 0
+  while p < n {
+    let c = b[p]
+    if c < 128 then {
+      list.push(out, JNum(float.from(c)))
+      p = p + 1
+    } else {
+      let size = if c < 224 then 2 else if c < 240 then 3 else 4
+      var code = if size == 2 then c - 192 else if size == 3 then c - 224 else c - 240
+      for i in 1..<size {
+        code = code * 64 + b[p + i] - 128
+      }
+      list.push(out, JNum(float.from(code)))
+      p = p + size
+    }
+  }
+  out
+}
+
+fn imploded(v: J) -> J!Stop = {
+  var out = ""
+  for x in items(v)! {
+    match x {
+      JNum(n) => string.push(out, data.char_text(int.from_saturating(n))),
+      _ => {
+        let _ = raise("Unicode codepoint must be numeric")!
+      },
+    }
+  }
+  ok(JStr(out))
+}
+
+fn all_paths(v: J, mut at: List[J], mut out: List[J]) -> Unit = match v {
+  JArr(xs) => {
+    for (i, x) in list.enumerate(xs) {
+      list.push(at, JNum(float.from(i)))
+      list.push(out, JArr(at))
+      all_paths(x, at, out)
+      let _ = list.pop(at)
+    }
+  },
+  JObj(m) => {
+    for (k, x) in m {
+      list.push(at, JStr(k))
+      list.push(out, JArr(at))
+      all_paths(x, at, out)
+      let _ = list.pop(at)
+    }
+  },
+  _ => (),
+}
+
+fn recased(v: J, from: Int, shift: Int) -> J!Stop = match v {
+  JStr(s) => {
+    var b = bytes.thaw(bytes.from_string(s))
+    let last = from + 25
+    for i in 0..<bytes.len(b) {
+      let c = b[i]
+      if c >= from and c <= last then b[i] = c + shift
+    }
+    ok(JStr(bytes.to_string_lossy(bytes.freeze(b))))
+  },
+  _ => raise("${described(v)} cannot change case: input must be a string"),
+}
+
+fn contains(a: J, b: J) -> J!Stop = if data.kind(a) == data.kind(b) then ok(JBool(holds(a, b)))
+  else raise("${described(a)} and ${described(b)} cannot have their containment checked")
+
+fn holds(a: J, b: J) -> Bool = match (a, b) {
+  (JArr(xs), JArr(ys)) => list.all(ys, (y) => list.any(xs, (x) => holds(x, y))),
+  (JObj(m), JObj(n)) => list.all(map.to_list(n), (e) => match map.get(m, e.0) {
+    some(x) => holds(x, e.1),
+    none => false,
+  }),
+  (JStr(x), JStr(y)) => string.contains(x, y),
+  _ => data.order(a, b) == 0,
+}
+
+fn affix(name: String, s: String, x: String) -> J = match name {
+  "startswith" => JBool(string.starts_with(s, x)),
+  "endswith" => JBool(string.ends_with(s, x)),
+  "ltrimstr" => JStr(string.strip_prefix(s, x) ?? s),
+  _ => JStr(string.strip_suffix(s, x) ?? s),
+}
+
+// The changes below take the value out of its slot first, so that nothing else
+// holds the list or map while it is changed, and no copy is made.
+fn add_in(mut slots: List[J], at: Int, b: J) -> J!Stop = match (kind_number(slots[at]), b) {
+  (4, JStr(y)) => match slots[at] {
+    JStr(s) => {
+      slots[at] = JNull
+      var out = s
+      string.push(out, y)
+      ok(JStr(out))
+    },
+    _ => ok(JNull),
+  },
+  (5, JArr(ys)) => match slots[at] {
+    JArr(xs) => {
+      slots[at] = JNull
+      var out = xs
+      for y in ys {
+        list.push(out, y)
+      }
+      ok(JArr(out))
+    },
+    _ => ok(JNull),
+  },
+  (6, JObj(ys)) => match slots[at] {
+    JObj(m) => {
+      slots[at] = JNull
+      var out = m
+      for (k, y) in ys {
+        out[k] = y
+      }
+      ok(JObj(out))
+    },
+    _ => ok(JNull),
+  },
+  _ => plus(slots[at], b),
+}
+
+fn kind_number(v: J) -> Int = data.rank(v)
+
+// Takes the element out for a change; what is left in the slot has null there.
+fn change_in(mut slots: List[J], mut marks: List[Int], at: Int, key: Int) -> J!Stop = {
+  if kind_number(slots[at]) == 0 then match slots[key] {
+    JStr(_) => {
+      slots[at] = JObj([:])
+    },
+    JNum(_) => {
+      slots[at] = JArr([])
+    },
+    _ => (),
+  }
+  let k = slots[key]
+  match (kind_number(slots[at]), k) {
+    (5, JNum(n)) => match slots[at] {
+      JArr(xs) => {
+        let size = list.len(xs)
+        let i = int.from_saturating(float.floor(n))
+        let to = if i < 0 then i + size else i
+        if to < 0 then raise("Out of bounds negative array index")
+        else {
+          slots[at] = JNull
+          var out = xs
+          while list.len(out) <= to {
+            list.push(out, JNull)
+          }
+          let x = out[to]
+          out[to] = JNull
+          marks[at] = to
+          slots[at] = JArr(out)
+          ok(x)
+        }
+      },
+      _ => ok(JNull),
+    },
+    (6, JStr(name)) => match slots[at] {
+      JObj(m) => {
+        slots[at] = JNull
+        var out = m
+        let x = map.get(out, name) ?? JNull
+        out[name] = JNull
+        slots[at] = JObj(out)
+        ok(x)
+      },
+      _ => ok(JNull),
+    },
+    _ => index(slots[at], k),
+  }
+}
+
+fn change_out(mut slots: List[J], marks: List[Int], at: Int, key: Int, v: J) -> J = match slots[at] {
+  JArr(xs) => {
+    slots[at] = JNull
+    var out = xs
+    out[marks[at]] = v
+    JArr(out)
+  },
+  JObj(m) => match slots[key] {
+    JStr(name) => {
+      slots[at] = JNull
+      var out = m
+      out[name] = v
+      JObj(out)
+    },
+    _ => JNull,
+  },
+  _ => JNull,
+}
+
+fn change_drop(mut slots: List[J], marks: List[Int], at: Int, key: Int) -> J = match slots[at] {
+  JArr(xs) => {
+    slots[at] = JNull
+    JArr(list.remove_at(xs, marks[at]))
+  },
+  JObj(m) => match slots[key] {
+    JStr(name) => {
+      slots[at] = JNull
+      JObj(map.remove(m, name))
+    },
+    _ => JNull,
+  },
+  _ => JNull,
+}
+
+let WITH_ONE = ["has", "split", "join", "_sort_by", "_group_by", "contains", "flatten", "startswith", "endswith", "ltrimstr", "rtrimstr", "_min_by", "_max_by"]
 
 fn with_one(name: String, v: J, a: J) -> J!Stop = match name {
   "has" => has(v, a),
@@ -305,7 +599,18 @@ fn with_one(name: String, v: J, a: J) -> J!Stop = match name {
   },
   "join" => join(v, a),
   "_sort_by" => sorted_by(v, a),
-  _ => grouped_by(v, a),
+  "_group_by" => grouped_by(v, a),
+  "contains" => contains(v, a),
+  "flatten" => match a {
+    JNum(n) => if n < 0.0 then raise("flatten depth must not be negative") else flattened(v, n),
+    _ => raise("flatten depth must not be negative"),
+  },
+  "_min_by" => extreme(v, JArr(sort_keys(a)!), -1),
+  "_max_by" => extreme(v, JArr(sort_keys(a)!), 1),
+  _ => match (v, a) {
+    (JStr(s), JStr(x)) => ok(affix(name, s, x)),
+    _ => if string.ends_with(name, "str") then ok(v) else raise("${name}() requires string inputs"),
+  },
 }
 
 fn assembled(slots: List[J], first: Int, n: Int) -> J!Stop = {
@@ -322,3 +627,23 @@ fn assembled(slots: List[J], first: Int, n: Int) -> J!Stop = {
 }
 
 fn bad_key() -> Unit!Stop = err(Raised(JStr("Object keys must be strings")))
+
+// `heavy` is for a left side in a slot of its own, to be added to in place.
+fn combined(heavy: Bool, mut work: List[J], op: Int, a: J, b: J) -> J!Stop = if heavy then add_in(work, 0, b) else calculate(op, a, b)
+
+fn keys_of(v: J) -> J = match v {
+  JObj(m) => JArr(list.map(map.keys(m), (k) => JStr(k))),
+  _ => JArr([]),
+}
+
+fn count_of(v: J) -> Int = match v {
+  JNum(n) => if n < 0.0 then -1 else int.from_saturating(float.ceil(n)),
+  _ => -1,
+}
+
+// The last use of what is in the slot empties it.
+fn index_at(mut slots: List[J], at: Int, key: J, last: Bool) -> J!Stop = {
+  let x = index(slots[at], key)!
+  if last then slots[at] = JNull
+  ok(x)
+}

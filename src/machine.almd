@@ -82,6 +82,7 @@ effect fn run(p: Plan, input: J, style: Style, mut out: Output) -> J? = {
   grow(slots, marks, top)
   var pc = 0
   var cur = input
+  var work = [JNull]
   var thrown: J? = none
   var failed: J? = none
   var back = false
@@ -131,8 +132,83 @@ effect fn run(p: Plan, input: J, style: Style, mut out: Output) -> J? = {
           },
         }
       },
+      39 => {
+        match ops.index(cur, p.consts[a]) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      40 => {
+        let n = ops.count_of(cur)
+        marks[frame + a] = list.len(forks)
+        marks[frame + a + 1] = n
+        pc = pc + 4
+        if n < 0 then {
+          thrown = some(JStr(if b == 0 then "Invalid arguments" else "nth doesn't support negative indices"))
+        } else back = n == 0 and b == 0
+      },
+      41 => {
+        let left = marks[frame + a + 1] - 1
+        marks[frame + a + 1] = left
+        pc = pc + 4
+        back = b == 1 and left >= 0
+        if left + b <= 0 and not back then drop_to(forks, marks[frame + a])
+      },
+      42 => {
+        cur = JNull
+        match ops.change_in(slots, marks, frame + a, frame + b) {
+          ok(x) => {
+            cur = x
+            pc = pc + 4
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      43 => {
+        cur = ops.change_out(slots, marks, frame + a, frame + b, cur)
+        pc = pc + 4
+      },
+      44 => {
+        cur = ops.change_drop(slots, marks, frame + a, frame + b)
+        pc = pc + 4
+      },
+      45 => {
+        cur = JNull
+        marks[frame + a] = 0
+        pc = pc + 4
+        match walk_in(slots, frame + a, b == 1) {
+          ok(true) => (),
+          ok(false) => {
+            cur = slots[frame + a]
+            pc = p.code[pc - 1]
+          },
+          err(Raised(e)) => {
+            thrown = some(e)
+          },
+        }
+      },
+      46 => {
+        pc = if walk_at(slots, marks, frame + a, work) then pc + 4 else p.code[pc + 3]
+        cur = work[0]
+        work[0] = JNull
+      },
+      47 => {
+        walk_out(slots, marks, frame + a, cur)
+        pc = p.code[pc + 3]
+      },
+      48 => {
+        walk_drop(slots, marks, frame + a)
+        pc = p.code[pc + 3]
+      },
       9 => {
-        match ops.index(slots[frame + a], cur) {
+        match ops.index_at(slots, frame + a, cur, b == 1) {
           ok(x) => {
             cur = x
             pc = pc + 4
@@ -172,7 +248,12 @@ effect fn run(p: Plan, input: J, style: Style, mut out: Output) -> J? = {
         pc = pc + 4
       },
       15 => {
-        match ops.calculate(b, cur, slots[frame + a]) {
+        let heavy = b == 6 and data.rank(cur) > 3
+        if heavy then {
+          work[0] = cur
+          cur = JNull
+        }
+        match ops.combined(heavy, work, b, cur, slots[frame + a]) {
           ok(x) => {
             cur = x
             pc = pc + 4
@@ -472,4 +553,105 @@ fn pass(p: Plan, mut marks: List[Int], frame: Int, base: Int, table: Int) -> Uni
       marks[base + 4 + 2 * i] = marks[owner + p.args[at + 1] + 1]
     }
   }
+}
+
+// The next item of a list or object being changed in place, put in `to`; at the
+// end the whole of it, and false.
+fn walk_at(mut slots: List[J], marks: List[Int], at: Int, mut to: List[J]) -> Bool = {
+  let i = marks[at]
+  match slots[at] {
+    JArr(xs) => {
+      let more = i < list.len(xs)
+      if more then {
+        slots[at] = JNull
+        var out = xs
+        to[0] = out[i]
+        out[i] = JNull
+        slots[at] = JArr(out)
+      } else {
+        to[0] = slots[at]
+        slots[at] = JNull
+      }
+      more
+    },
+    JObj(m) => match key_at(slots[at + 1], i) {
+      some(k) => {
+        slots[at] = JNull
+        var out = m
+        to[0] = map.get(out, k) ?? JNull
+        out[k] = JNull
+        slots[at] = JObj(out)
+        true
+      },
+      none => {
+        to[0] = slots[at]
+        slots[at] = JNull
+        false
+      },
+    },
+    _ => false,
+  }
+}
+
+fn key_at(keys: J, i: Int) -> String? = match keys {
+  JArr(ks) => match list.get(ks, i) {
+    some(JStr(k)) => some(k),
+    _ => none,
+  },
+  _ => none,
+}
+
+fn walk_out(mut slots: List[J], mut marks: List[Int], at: Int, v: J) -> Unit = {
+  let i = marks[at]
+  marks[at] = i + 1
+  match slots[at] {
+    JArr(xs) => {
+      slots[at] = JNull
+      var out = xs
+      out[i] = v
+      slots[at] = JArr(out)
+    },
+    JObj(m) => match key_at(slots[at + 1], i) {
+      some(k) => {
+        slots[at] = JNull
+        var out = m
+        out[k] = v
+        slots[at] = JObj(out)
+      },
+      none => (),
+    },
+    _ => (),
+  }
+}
+
+fn walk_drop(mut slots: List[J], mut marks: List[Int], at: Int) -> Unit = {
+  let i = marks[at]
+  match slots[at] {
+    JArr(xs) => {
+      slots[at] = JArr(list.remove_at(xs, i))
+    },
+    JObj(m) => {
+      marks[at] = i + 1
+      match key_at(slots[at + 1], i) {
+        some(k) => {
+          slots[at] = JObj(map.remove(m, k))
+        },
+        none => (),
+      }
+    },
+    _ => (),
+  }
+}
+
+// Whether there is anything to go through.
+fn walk_in(mut slots: List[J], at: Int, lenient: Bool) -> Bool!Stop = match data.rank(slots[at]) {
+  5 => ok(true),
+  6 => {
+    slots[at + 1] = ops.keys_of(slots[at])
+    ok(true)
+  },
+  _ => if lenient then ok(false) else {
+    let _ = ops.children(slots[at])!
+    ok(false)
+  },
 }

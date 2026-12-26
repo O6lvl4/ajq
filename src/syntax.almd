@@ -37,7 +37,10 @@ type Q =
   | Reduce(Q, String, Q, Q)
   | Foreach(Q, String, Q, Q, Q?)
   | Let(Q, String, Q)
-  | Def(String, List[String], Q, Q)
+  | Defs(List[(String, List[String], Q)], Q)
+  | Assign(String, Q, Q)
+  | ChangeAt(Q, Q)
+  | ChangeEach(Q, Bool)
   | Call(String, List[Q])
 
 let EMPTY_LIST = JArr([])
@@ -255,9 +258,11 @@ fn fail_name(t: Tok) -> String! = err("syntax error: expected a name, found ${sh
 
 fn pipe(ts: List[Tok], mut at: Int) -> Q! = {
   if is_name(ts[at], "def") then {
-    let (name, params, body) = definition(ts, at)!
-    let rest = if ts[at] == TEnd then Here else pipe(ts, at)!
-    ok(Def(name, params, body, rest))
+    var defs: List[(String, List[String], Q)] = []
+    while is_name(ts[at], "def") {
+      list.push(defs, definition(ts, at)!)
+    }
+    ok(Defs(defs, if ts[at] == TEnd then Here else pipe(ts, at)!))
   } else {
     let left = comma(ts, at)!
     if is_name(ts[at], "as") then {
@@ -287,8 +292,19 @@ fn comma(ts: List[Tok], mut at: Int) -> Q! = {
 }
 
 fn default_of(ts: List[Tok], mut at: Int) -> Q! = {
-  let left = either(ts, at)!
+  let left = assigned(ts, at)!
   if take_op(ts, at, "//") then ok(Default(left, default_of(ts, at)!)) else ok(left)
+}
+
+fn assigned(ts: List[Tok], mut at: Int) -> Q! = {
+  let left = either(ts, at)!
+  match op_in(ts[at], ["=", "|=", "+=", "-=", "*=", "/=", "%=", "//="]) {
+    some(op) => {
+      at = at + 1
+      ok(Assign(op, left, either(ts, at)!))
+    },
+    none => ok(left),
+  }
 }
 
 fn either(ts: List[Tok], mut at: Int) -> Q! = {
@@ -434,7 +450,10 @@ fn primary(ts: List[Tok], mut at: Int) -> Q! = {
       _ => ok(Here),
     },
     TOp("..") => ok(Everything),
-    TOp("-") => ok(Neg(postfix(ts, at)!)),
+    TOp("-") => match postfix(ts, at)! {
+      Lit(JNum(x)) => ok(Lit(JNum(-x))),
+      q => ok(Neg(q)),
+    },
     TOp("(") => {
       let q = pipe(ts, at)!
       expect(ts, at, ")")!
