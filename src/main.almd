@@ -50,13 +50,13 @@ effect fn quit(code: Int, message: String) -> Unit = {
 
 effect fn main() -> Unit = {
   match read_options(env.args()) {
-    err(e) => quit(2, "ajq: error: ${e}")!,
+    err(e) => quit(2, "aljq: error: ${e}")!,
     ok(o) => match o.filter {
-      none => quit(2, "Usage: ajq [-c] [-r] [-n] FILTER [FILE...]")!,
+      none => quit(2, "Usage: aljq [-c] [-r] [-n] FILTER [FILE...]")!,
       some(given) => match syntax.parse(if o.from_file then fs.read_text(given)! else given) {
-        err(e) => quit(3, "ajq: error: ${e}")!,
+        err(e) => quit(3, "aljq: error: ${e}")!,
         ok(q) => match plan.compile(q) {
-          err(e) => quit(3, "ajq: error: ${e}")!,
+          err(e) => quit(3, "aljq: error: ${e}")!,
           ok(p) => feed(o, p, need.of(q, need.Whole), guard_of(q))!,
         },
       },
@@ -131,7 +131,7 @@ effect fn feed(o: Options, p: plan.Plan, n: need.Need, door: Guard?) -> Unit = {
           },
           err(e) => {
             machine.flush(out)!
-            eprintln("ajq: error: ${e}")
+            eprintln("aljq: error: ${e}")
             code = BAD_INPUT
           },
         }
@@ -177,7 +177,7 @@ effect fn whole_input(o: Options, p: plan.Plan, mut out: machine.Output, mut slo
     }
     if bad == "" then one(o, p, JArr(all), out, slots, marks, forks, lists)!
     else {
-      eprintln("ajq: error: ${bad}")
+      eprintln("aljq: error: ${bad}")
       BAD_INPUT
     }
   }
@@ -187,7 +187,7 @@ effect fn one(o: Options, p: plan.Plan, v: J, mut out: machine.Output, mut slots
   none => 0,
   some(e) => {
     machine.flush(out)!
-    eprintln("ajq: error: ${message_of(e)}")
+    eprintln("aljq: error: ${message_of(e)}")
     5
   },
 }

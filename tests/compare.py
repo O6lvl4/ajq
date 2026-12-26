@@ -1,4 +1,4 @@
-# Runs every case through a reference jq and through ajq, and compares output and exit code.
+# Runs every case through a reference jq and through aljq, and compares output and exit code.
 import subprocess, sys
 
 def answer(cmd, query, text):
