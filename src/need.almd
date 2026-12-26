@@ -1,0 +1,254 @@
+// What a filter can look at in its input, and a reader that builds only that.
+// The rest of the text is still checked, so bad JSON is found as before.
+import self.data.{J, JStr, JArr, JObj}
+import self.data
+import self.syntax.{Q, Here, Lit, Text, Var, Index, Each, Collect, Build, Neg, Pipe, Comma, Both, Either, Default, Math, If, Try, Reduce, Foreach, Let, Call}
+
+type Need =
+  | Whole
+  | Kind
+  | Fields(List[Field])
+  | Items(Need)
+
+type Field = { name: String, key: Bytes, need: Need }
+
+fn join(a: Need, b: Need) -> Need = match (a, b) {
+  (Kind, _) => b,
+  (_, Kind) => a,
+  (Fields(xs), Fields(ys)) => Fields(list.fold(ys, xs, (acc, y) => with_field(acc, y))),
+  (Items(x), Items(y)) => Items(join(x, y)),
+  _ => Whole,
+}
+
+fn with_field(xs: List[Field], y: Field) -> List[Field] =
+  if list.any(xs, (x) => x.name == y.name) then list.map(xs, (x) => if x.name == y.name then Field { name: x.name, key: x.key, need: join(x.need, y.need) } else x)
+  else xs + [y]
+
+// What `q` needs of its input when `out` is all that is used of its outputs.
+// A filter that defines functions may give any name another meaning: Whole.
+fn of(q: Q, out: Need) -> Need = match q {
+  Here => out,
+  Lit(_) => Kind,
+  Var(_) => Kind,
+  Index(base, Lit(JStr(k))) => of(base, Fields([Field { name: k, key: bytes.from_string(k), need: out }])),
+  Each(base) => of(base, Items(out)),
+  Pipe(a, b) => of(a, of(b, out)),
+  Comma(a, b) => join(of(a, out), of(b, out)),
+  Both(a, b) => join(of(a, Kind), of(b, Kind)),
+  Either(a, b) => join(of(a, Kind), of(b, Kind)),
+  If(asked, yes, no) => join(of(asked, Kind), join(of(yes, out), of(no, out))),
+  Math(_, a, b) => join(of(a, Whole), of(b, Whole)),
+  Neg(a) => of(a, Whole),
+  Default(a, b) => join(of(a, out), of(b, out)),
+  Try(body, _) => of(body, out),
+  Collect(none) => Kind,
+  Collect(some(inner)) => of(inner, element(out)),
+  Build(entries) => list.fold(entries, Kind, (acc, e) => join(acc, join(of(e.0, Whole), of(e.1, Whole)))),
+  Text(parts) => list.fold(parts, Kind, (acc, p) => join(acc, of(p, Whole))),
+  Let(source, _, body) => join(of(source, Whole), of(body, out)),
+  Reduce(source, _, init, _) => join(of(source, Whole), of(init, Whole)),
+  Foreach(source, _, init, _, _) => join(of(source, Whole), of(init, Whole)),
+  Call("select", [asked]) => join(of(asked, Kind), out),
+  Call("map", [f]) => Items(of(f, element(out))),
+  Call("type", []) => Kind,
+  Call("not", []) => Kind,
+  Call("empty", []) => Kind,
+  _ => Whole,
+}
+
+fn element(out: Need) -> Need = match out {
+  Items(n) => n,
+  Kind => Kind,
+  _ => Whole,
+}
+
+fn is_whole(n: Need) -> Bool = match n {
+  Whole => true,
+  _ => false,
+}
+
+fn read(b: Bytes, mut p: Int, depth: Int, need: Need) -> J! = {
+  data.skip_space(b, p)
+  if p >= bytes.len(b) then data.read_value(b, p, depth)
+  else match need {
+    Whole => data.read_value(b, p, depth),
+    Fields(fields) => if b[p] == 123 then read_fields(b, p, depth, fields) else data.read_value(b, p, depth),
+    Items(n) => if b[p] == 91 then read_items(b, p, depth, n)
+    else if b[p] == 123 then read_entries(b, p, depth, n)
+    else data.read_value(b, p, depth),
+    Kind => {
+      let c = b[p]
+      if c == 123 or c == 91 or c == 34 then {
+        pass(b, p, depth)!
+        ok(if c == 123 then JObj([:]) else if c == 91 then JArr([]) else JStr(""))
+      } else data.read_value(b, p, depth)
+    },
+  }
+}
+
+fn too_deep() -> Unit! = err("Exceeds depth limit for parsing")
+
+// Goes past one value, checking it as the reader does.
+fn pass(b: Bytes, mut p: Int, depth: Int) -> Unit! = {
+  data.skip_space(b, p)
+  let c = if p < bytes.len(b) then b[p] else 0
+  if c == 34 then pass_string(b, p)
+  else if c == 123 then pass_object(b, p, depth)
+  else if c == 91 then pass_array(b, p, depth)
+  else {
+    let _ = data.read_value(b, p, depth)!
+    ok(())
+  }
+}
+
+fn pass_string(b: Bytes, mut p: Int) -> Unit! = {
+  let n = bytes.len(b)
+  let start = p
+  p = p + 1
+  while p < n and b[p] != 34 and b[p] != 92 {
+    p = p + 1
+  }
+  if p < n and b[p] == 34 then {
+    p = p + 1
+    ok(())
+  } else {
+    p = start
+    let _ = data.read_string(b, p)!
+    ok(())
+  }
+}
+
+fn pass_array(b: Bytes, mut p: Int, depth: Int) -> Unit! = {
+  if depth > data.MAX_DEPTH then too_deep()!
+  p = p + 1
+  data.skip_space(b, p)
+  if p < bytes.len(b) and b[p] == 93 then {
+    p = p + 1
+  } else {
+    var open = true
+    while open {
+      pass(b, p, depth + 1)!
+      open = data.more_items(b, p, 93)!
+    }
+  }
+  ok(())
+}
+
+fn pass_object(b: Bytes, mut p: Int, depth: Int) -> Unit! = {
+  if depth > data.MAX_DEPTH then too_deep()!
+  if starts_empty(b, p) then ok(())
+  else {
+    var open = true
+    while open {
+      at_key(b, p)!
+      pass_string(b, p)!
+      after_key(b, p)!
+      pass(b, p, depth + 1)!
+      open = data.more_items(b, p, 125)!
+    }
+    ok(())
+  }
+}
+
+// Goes past `{`, and past `}` when nothing is in between.
+fn starts_empty(b: Bytes, mut p: Int) -> Bool = {
+  p = p + 1
+  data.skip_space(b, p)
+  let empty = p < bytes.len(b) and b[p] == 125
+  if empty then p = p + 1
+  empty
+}
+
+fn at_key(b: Bytes, mut p: Int) -> Unit! = {
+  data.skip_space(b, p)
+  if p >= bytes.len(b) or b[p] != 34 then data.bad_key(p) else ok(())
+}
+
+fn after_key(b: Bytes, mut p: Int) -> Unit! = {
+  data.skip_space(b, p)
+  if p >= bytes.len(b) or b[p] != 58 then data.bad_key(p)
+  else {
+    p = p + 1
+    ok(())
+  }
+}
+
+fn read_items(b: Bytes, mut p: Int, depth: Int, need: Need) -> J! = {
+  if depth > data.MAX_DEPTH then too_deep()!
+  var out: List[J] = []
+  p = p + 1
+  data.skip_space(b, p)
+  if p < bytes.len(b) and b[p] == 93 then {
+    p = p + 1
+  } else {
+    var open = true
+    while open {
+      list.push(out, read(b, p, depth + 1, need)!)
+      open = data.more_items(b, p, 93)!
+    }
+  }
+  ok(JArr(out))
+}
+
+fn read_entries(b: Bytes, mut p: Int, depth: Int, need: Need) -> J! = {
+  if depth > data.MAX_DEPTH then too_deep()!
+  var out: Map[String, J] = [:]
+  if not starts_empty(b, p) then {
+    var open = true
+    while open {
+      at_key(b, p)!
+      let key = data.read_string(b, p)!
+      after_key(b, p)!
+      out[key] = read(b, p, depth + 1, need)!
+      open = data.more_items(b, p, 125)!
+    }
+  }
+  ok(JObj(out))
+}
+
+fn read_fields(b: Bytes, mut p: Int, depth: Int, fields: List[Field]) -> J! = {
+  if depth > data.MAX_DEPTH then too_deep()!
+  var out: Map[String, J] = [:]
+  if not starts_empty(b, p) then {
+    var open = true
+    while open {
+      at_key(b, p)!
+      let found = which(b, p, fields)!
+      after_key(b, p)!
+      if found < 0 then pass(b, p, depth + 1)!
+      else {
+        out[fields[found].name] = read(b, p, depth + 1, fields[found].need)!
+      }
+      open = data.more_items(b, p, 125)!
+    }
+  }
+  ok(JObj(out))
+}
+
+// Goes past a key; the field it names, or -1.
+fn which(b: Bytes, mut p: Int, fields: List[Field]) -> Int! = {
+  let start = p + 1
+  pass_string(b, p)!
+  let size = p - 1 - start
+  if has_escape(b, start, size) then {
+    var again = start - 1
+    let name = data.read_string(b, again)!
+    ok(list.find_index(fields, (f) => f.name == name) ?? -1)
+  } else {
+    var i = 0
+    while i < list.len(fields) and not same(b, start, size, fields[i].key) {
+      i = i + 1
+    }
+    ok(if i < list.len(fields) then i else -1)
+  }
+}
+
+fn has_escape(b: Bytes, start: Int, size: Int) -> Bool = {
+  var i = 0
+  while i < size and b[start + i] != 92 {
+    i = i + 1
+  }
+  i < size
+}
+
+fn same(b: Bytes, start: Int, size: Int, key: Bytes) -> Bool = size == bytes.len(key) and data.at_word(b, start, key)

@@ -26,7 +26,7 @@ fn index(v: J, key: J) -> J!Stop = match (v, key) {
   (JNull, JStr(_)) => ok(JNull),
   (JNull, JNum(_)) => ok(JNull),
   (JNull, JNull) => ok(JNull),
-  (_, JStr(k)) => err(Raised(JStr("Cannot index ${data.kind(v)} with \"${k}\""))),
+  (_, JStr(k)) => err(Raised(JStr("Cannot index ${data.kind(v)} with string (\"${k}\")"))),
   _ => err(Raised(JStr("Cannot index ${data.kind(v)} with ${data.kind(key)}"))),
 }
 

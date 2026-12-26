@@ -21,7 +21,7 @@ python3 tests/compare.py jq ./ajq
 python3 tests/compare.py jq wasmtime run ajq.wasm
 ```
 
-Against jq 1.8.2, 110 of the 112 cases agree, on native and on WebAssembly. Two differ:
+Against jq 1.8.2, 137 of the 139 cases agree, on native and on WebAssembly. Two differ:
 
 - Numbers are not always printed with the spelling they had in the filter: `1.0` prints as `1`.
 - `{(1): 2}` fails when it runs, with exit code 5. jq refuses it before running, with exit code 3.

@@ -110,3 +110,30 @@ any, all	[true,false]
 startswith("a"), endswith("b"), ltrimstr("a"), rtrimstr("b")	"ab"
 ascii_downcase, ascii_upcase	"aBcé"
 [.[] | numbers, strings]	[1,"a",null]
+.a	{"a":1,"a":{"b":2},"z":[1,{"q":null}]}
+.b.c, .b	{"b":{"c":1,"d":"é\n"},"\u0062":{"c":3},"x":"\ud83d\ude00"}
+.a.b	{"a":[1]}
+.a.b?	{"a":[1]}
+.[] | .id	[{"id":1,"x":[1,2]},{"y":2},{"id":null}]
+.[] | .id	{"p":{"id":1,"x":[1,2]},"q":{"y":2}}
+[.[] | select(.n > 1) | {n, k: .o.p}]	[{"n":1},{"n":2,"o":{"p":[3],"r":{}},"s":"x"}]
+select(.a)	{"a":{"b":1},"c":"kept"}
+select(.a)	{"a":null,"c":"dropped"}
+select(.a > 1) | .c, .	{"a":2,"c":"é"}
+select(.a.b == 1)	[1]
+if .a then .b else .c end	{"a":[],"b":1,"c":2}
+if .a then .b else .c end	{"a":false,"b":1,"c":{"d":2}}
+.a // .b	{"a":null,"b":{"c":[1]}}
+.a | type, (.b | not)	{"a":{"b":{}},"c":1}
+map(type)	[1,"a",[2],{"b":3},null,true]
+map({a, b: (.c | length)})	[{"a":1,"c":[1,2]},{"c":"xyz","d":0}]
+def select(f): 7; select(.a)	{"a":1,"b":2}
+"\(.a) \(.b.c)"	{"a":"x","b":{"c":[1],"d":2}}
+.a as $x | .b | [., $x]	{"a":[1],"b":2,"c":3}
+.a	{"a":1,"b":[1,2}
+.a	{"a":1,"b":"\q"}
+.a	{"a":1,"b":nul}
+.a	{"a":1 "b":2}
+.a	{"b":{"c":1,},"a":2}
+select(.a == 1)	{"a":2,"b":[tru]}
+try .a.b catch .	{"a":"text","b":1}
